@@ -18,6 +18,7 @@ mod pattern;
 mod rules;
 mod score;
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use elements_rs::Element;
@@ -36,22 +37,40 @@ const MAX_TRANSFORMS: usize = 1000;
 const MAX_PATTERN_ATOMS: usize = 11;
 /// Bonds around a region that a tie-break between tautomers looks at.
 const TIE_BREAK_RADIUS: usize = 3;
+/// Tautomers a capped enumeration keeps while it improves on its best.
+const BEAM_WIDTH: usize = 64;
 
 /// The canonical tautomer of `smiles`, or `smiles` itself when it has no
 /// mobile hydrogen or is already canonical.
+///
+/// Two stages, each a search over the regions of the molecule it is given. The
+/// first applies the heteroatom 1,3 shift only (amide and imidic acid, thioamide,
+/// lactam and lactim): its regions are small and its result does not depend on
+/// which of these tautomers `smiles` writes. The second applies every rule,
+/// starting from that result. A search finds its regions from the tautomer it
+/// starts from and, where a cap ends an enumeration, returns what that start
+/// reaches, so one common start gives one result for the forms of a molecule that
+/// differ by this shift only (the imidic acids of a peptide).
 pub(crate) fn canonical(smiles: Smiles) -> Smiles {
+    let smiles = normalise(smiles, true);
+    normalise(smiles, false)
+}
+
+/// One search over the regions of `smiles`, with the rules of the first stage
+/// only when `first_stage_only`.
+fn normalise(smiles: Smiles, first_stage_only: bool) -> Smiles {
     // Matching before perceiving aromaticity is a cheap filter: perception
     // only turns bonds aromatic, which can remove matches but never add them.
     let mut graph = Graph::new(&smiles);
     let all: Vec<usize> = (0..graph.atom_count()).collect();
-    if find_matches(&graph, |_| &all).is_empty() {
+    if find_matches(&graph, first_stage_only, |_| &all).is_empty() {
         return smiles;
     }
     if graph.perceive(&smiles).is_err() {
         // No Kekulé structure to match the rules against.
         return smiles;
     }
-    let sites = find_matches(&graph, |_| &all);
+    let sites = find_matches(&graph, first_stage_only, |_| &all);
     if sites.is_empty() {
         return smiles;
     }
@@ -61,6 +80,7 @@ pub(crate) fn canonical(smiles: Smiles) -> Smiles {
         original: graph.clone(),
         graph,
         systems,
+        first_stage_only,
         perceived: HashMap::new(),
     };
     let regions = search.regions(&sites);
@@ -86,12 +106,18 @@ struct RuleMatches {
     matches: Vec<Vec<usize>>,
 }
 
-/// Matches of every rule whose first atom is one of `seeds(n)`, `n` being the
-/// atoms of the rule's pattern, leaving out shifts that give an identical
-/// molecule (a carboxylic acid's two oxygens).
-fn find_matches<'a>(graph: &Graph, seeds: impl Fn(usize) -> &'a [usize]) -> Vec<RuleMatches> {
+/// Matches of every rule (those of the first stage when `first_stage_only`)
+/// whose first atom is one of `seeds(n)`, `n` being the atoms of the rule's
+/// pattern, leaving out shifts that give an identical molecule (a carboxylic
+/// acid's two oxygens).
+fn find_matches<'a>(
+    graph: &Graph,
+    first_stage_only: bool,
+    seeds: impl Fn(usize) -> &'a [usize],
+) -> Vec<RuleMatches> {
     RULES
         .iter()
+        .filter(|rule| rule.first_stage || !first_stage_only)
         .filter_map(|rule| {
             let mut matches = Vec::new();
             rule.pattern.for_each_match(
@@ -324,6 +350,8 @@ struct Search<'a> {
     /// The tautomer under evaluation.
     graph: Graph,
     systems: RingSystems,
+    /// Whether the search applies the rules of the first stage only.
+    first_stage_only: bool,
     /// Aromatic flags of ring systems already perceived, by `perception_key`.
     perceived: HashMap<(usize, Vec<u8>), Vec<bool>>,
 }
@@ -458,7 +486,9 @@ impl Search<'_> {
             self.load(region, &current);
             let aromatic = self.has_aromatic_ring(region);
             next += 1;
-            for site in find_matches(&self.graph, |atoms| &region.reach[atoms - 1]) {
+            for site in find_matches(&self.graph, self.first_stage_only, |atoms| {
+                &region.reach[atoms - 1]
+            }) {
                 // A match with no atom in the region belongs to another region.
                 let rule = site.rule;
                 let (inside, touching): (Vec<_>, Vec<_>) = site
@@ -490,9 +520,9 @@ impl Search<'_> {
             }
         }
         if capped {
-            let climbed = self.climb(region, &states);
-            if seen.insert(climbed.key.clone()) {
-                states.push(climbed);
+            let best = self.beam(region, &states);
+            if seen.insert(best.key.clone()) {
+                states.push(best);
             }
         }
         self.load(region, &input);
@@ -500,45 +530,53 @@ impl Search<'_> {
     }
 
     /// Where a capped enumeration stops, the best state found so far depends on
-    /// the input form. Continue from it by single shifts that raise the score
-    /// until none does, so that every form of a molecule ends in the same
-    /// tautomer; the work is bounded by the number of shifts, not by `2^k`.
-    fn climb(&mut self, region: &Region, states: &[State]) -> State {
-        let mut best = (i32::MIN, 0);
-        for (index, state) in states.iter().enumerate() {
-            self.load(region, state);
-            let score = score::score(&self.graph, region);
-            if score > best.0 {
-                best = (score, index);
-            }
-        }
-        let (mut score, index) = best;
-        let mut current = states[index].clone();
+    /// the input form. Continue with a beam search over single shifts: keep the
+    /// `BEAM_WIDTH` highest-scoring states, expand those not expanded yet, and
+    /// repeat until no new state enters the beam. Every form of a molecule then
+    /// ends in the same tautomer unless the forms are far apart; the work is
+    /// bounded by the beam, not by `2^k`.
+    fn beam(&mut self, region: &Region, states: &[State]) -> State {
+        let mut seen: HashSet<Key> = states.iter().map(|state| state.key.clone()).collect();
+        let mut beam: Vec<(i32, State)> = states
+            .iter()
+            .map(|state| {
+                self.load(region, state);
+                (score::score(&self.graph, region), state.clone())
+            })
+            .collect();
+        let mut expanded: HashSet<Key> = HashSet::new();
         loop {
-            self.load(region, &current);
-            let aromatic = self.has_aromatic_ring(region);
-            let mut improved: Option<(i32, State)> = None;
-            for site in find_matches(&self.graph, |atoms| &region.reach[atoms - 1]) {
-                for mapping in site
-                    .matches
-                    .iter()
-                    .filter(|mapping| mapping.iter().all(|&atom| region.contains(atom)))
-                {
-                    self.apply(site.rule, mapping);
-                    self.reperceive(region, aromatic);
-                    let product_score = score::score(&self.graph, region);
-                    if product_score > improved.as_ref().map_or(score, |&(best, _)| best) {
-                        improved = Some((product_score, self.capture(region)));
-                    }
-                    self.load(region, &current);
-                }
+            // Stable, so that equal scores keep the order they were found in.
+            beam.sort_by_key(|&(score, _)| Reverse(score));
+            beam.truncate(BEAM_WIDTH);
+            let fresh: Vec<State> = beam
+                .iter()
+                .filter(|(_, state)| expanded.insert(state.key.clone()))
+                .map(|(_, state)| state.clone())
+                .collect();
+            if fresh.is_empty() {
+                return beam.swap_remove(0).1;
             }
-            match improved {
-                Some((better, state)) => {
-                    score = better;
-                    current = state;
+            for current in &fresh {
+                self.load(region, current);
+                let aromatic = self.has_aromatic_ring(region);
+                for site in find_matches(&self.graph, self.first_stage_only, |atoms| {
+                    &region.reach[atoms - 1]
+                }) {
+                    for mapping in site
+                        .matches
+                        .iter()
+                        .filter(|mapping| mapping.iter().all(|&atom| region.contains(atom)))
+                    {
+                        self.apply(site.rule, mapping);
+                        self.reperceive(region, aromatic);
+                        let product = self.capture(region);
+                        if seen.insert(product.key.clone()) {
+                            beam.push((score::score(&self.graph, region), product));
+                        }
+                        self.load(region, current);
+                    }
                 }
-                None => return current,
             }
         }
     }
@@ -850,13 +888,14 @@ mod tests {
         let mut graph = Graph::new(&smiles);
         graph.perceive(&smiles).unwrap();
         let all: Vec<usize> = (0..graph.atom_count()).collect();
-        let sites = find_matches(&graph, |_| &all);
+        let sites = find_matches(&graph, false, |_| &all);
         let systems = RingSystems::new(&graph);
         let mut search = Search {
             base: &smiles,
             original: graph.clone(),
             graph,
             systems,
+            first_stage_only: false,
             perceived: HashMap::new(),
         };
         let regions = search.regions(&sites);

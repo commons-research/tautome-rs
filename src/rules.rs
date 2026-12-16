@@ -19,6 +19,8 @@ use super::pattern::{BondTest, Pattern, Test};
 
 pub(super) struct Rule {
     pub(super) pattern: Pattern,
+    /// Whether the first stage of the search applies the rule, see [`super::canonical`].
+    pub(super) first_stage: bool,
 }
 
 /// `[#7+0,S,O,Se,Te]`: a hydrogen donor or acceptor of the 1,3 shift.
@@ -96,6 +98,7 @@ pub(super) const RULES: &[Rule] = &[
     // --- #22: RDKit rows 0, 1, 4, 5, 6 (non-aromatic 1,3 shifts) ---
     // Row 0, `1,3 (thio)keto/enol f`: `[CX4!H0R{0-2}]-[C;z{1-2}]=[O,S,Se,Te;X1]`.
     Rule {
+        first_stage: false,
         pattern: Pattern {
             atoms: &[
                 SP3_CH,
@@ -110,6 +113,7 @@ pub(super) const RULES: &[Rule] = &[
     },
     // Row 1, `1,3 (thio)keto/enol r`: `[O,S,Se,Te;X2!H0]-[#6;z{1-2}]=[C,cz{0-1}R{0-1}]`.
     Rule {
+        first_stage: false,
         pattern: Pattern {
             atoms: &[
                 Test::And(&[
@@ -128,6 +132,7 @@ pub(super) const RULES: &[Rule] = &[
     },
     // Row 4, `aliphatic imine f`: `[CX4R{0-2}!H0]-[Cz1]=[NX2;N!H0,$(N-a)]`.
     Rule {
+        first_stage: false,
         pattern: Pattern {
             atoms: &[
                 SP3_CH,
@@ -142,6 +147,7 @@ pub(super) const RULES: &[Rule] = &[
     },
     // Row 5, `aliphatic imine r`: `[NX3;NH2,$([NH1]-a)]-[C;z{1-2}]=[CX3]`.
     Rule {
+        first_stage: false,
         pattern: Pattern {
             atoms: &[
                 ENAMINE_N,
@@ -156,6 +162,7 @@ pub(super) const RULES: &[Rule] = &[
     },
     // Row 6, `special imine f`: `[Nz0!H0]-[C]=[Cz0X3R0]`.
     Rule {
+        first_stage: false,
         pattern: Pattern {
             atoms: &[
                 Test::And(&[
@@ -181,6 +188,7 @@ pub(super) const RULES: &[Rule] = &[
     // <-> 2-methylene-1,2-dihydropyridine. Row 8 (`special imine r2`) yields the
     // same products on every molecule tried, so it is not ported.
     Rule {
+        first_stage: false,
         pattern: Pattern {
             atoms: &[
                 Test::And(&[
@@ -207,6 +215,7 @@ pub(super) const RULES: &[Rule] = &[
     // RDKit row 11, `1,3 heteroatom H shift`: amide <-> imidic acid, thioamide
     // <-> imidothioic acid, lactam <-> lactim and amidine N-C=N shifts.
     Rule {
+        first_stage: true,
         pattern: Pattern {
             atoms: &[DONOR, BRIDGE, HETEROATOM],
             bonds: &[
@@ -218,36 +227,47 @@ pub(super) const RULES: &[Rule] = &[
     // RDKit rows 2, 3, 12-20 (ticket #23): 1,5 / 1,7 / 1,9 / 1,11 shifts, in
     // aromatic ring systems too, and the furanone 1,3 shifts.
     Rule {
+        first_stage: false,
         pattern: KETO_ENOL_15_FORWARD,
     },
     Rule {
+        first_stage: false,
         pattern: KETO_ENOL_15_REVERSE,
     },
     Rule {
+        first_stage: false,
         pattern: HETEROATOM_15_A,
     },
     Rule {
+        first_stage: false,
         pattern: HETEROATOM_15_B,
     },
     Rule {
+        first_stage: false,
         pattern: HETEROATOM_15_C,
     },
     Rule {
+        first_stage: false,
         pattern: HETEROATOM_17_FORWARD,
     },
     Rule {
+        first_stage: false,
         pattern: HETEROATOM_17_REVERSE,
     },
     Rule {
+        first_stage: false,
         pattern: HETEROATOM_19,
     },
     Rule {
+        first_stage: false,
         pattern: HETEROATOM_111,
     },
     Rule {
+        first_stage: false,
         pattern: FURANONE_FORWARD,
     },
     Rule {
+        first_stage: false,
         pattern: FURANONE_REVERSE,
     },
 ];
