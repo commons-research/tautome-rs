@@ -693,7 +693,8 @@ mod tests {
 
     #[test]
     fn enumeration_lists_each_tautomer_once() {
-        assert_eq!(tautomers("CC(=O)NC"), 2);
+        // Amide, imidic acid and the enol of the methyl.
+        assert_eq!(tautomers("CC(=O)NC"), 3);
         // Urea: the amide and one imidic acid per nitrogen.
         assert_eq!(tautomers("NC(=O)N"), 3);
     }
