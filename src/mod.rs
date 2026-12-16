@@ -452,6 +452,7 @@ impl Search<'_> {
         let mut seen: HashSet<Key> = HashSet::from([input.key.clone()]);
         let mut transforms = 0;
         let mut next = 0;
+        let mut capped = false;
         'search: while next < states.len() {
             let current = states[next].clone();
             self.load(region, &current);
@@ -475,6 +476,7 @@ impl Search<'_> {
                 transforms += 1;
                 for mapping in inside {
                     if transforms >= MAX_TRANSFORMS || states.len() >= MAX_TAUTOMERS {
+                        capped = true;
                         break 'search;
                     }
                     self.apply(rule, &mapping);
@@ -487,8 +489,58 @@ impl Search<'_> {
                 }
             }
         }
+        if capped {
+            let climbed = self.climb(region, &states);
+            if seen.insert(climbed.key.clone()) {
+                states.push(climbed);
+            }
+        }
         self.load(region, &input);
         Enumeration::Tautomers(states)
+    }
+
+    /// Where a capped enumeration stops, the best state found so far depends on
+    /// the input form. Continue from it by single shifts that raise the score
+    /// until none does, so that every form of a molecule ends in the same
+    /// tautomer; the work is bounded by the number of shifts, not by `2^k`.
+    fn climb(&mut self, region: &Region, states: &[State]) -> State {
+        let mut best = (i32::MIN, 0);
+        for (index, state) in states.iter().enumerate() {
+            self.load(region, state);
+            let score = score::score(&self.graph, region);
+            if score > best.0 {
+                best = (score, index);
+            }
+        }
+        let (mut score, index) = best;
+        let mut current = states[index].clone();
+        loop {
+            self.load(region, &current);
+            let aromatic = self.has_aromatic_ring(region);
+            let mut improved: Option<(i32, State)> = None;
+            for site in find_matches(&self.graph, |atoms| &region.reach[atoms - 1]) {
+                for mapping in site
+                    .matches
+                    .iter()
+                    .filter(|mapping| mapping.iter().all(|&atom| region.contains(atom)))
+                {
+                    self.apply(site.rule, mapping);
+                    self.reperceive(region, aromatic);
+                    let product_score = score::score(&self.graph, region);
+                    if product_score > improved.as_ref().map_or(score, |&(best, _)| best) {
+                        improved = Some((product_score, self.capture(region)));
+                    }
+                    self.load(region, &current);
+                }
+            }
+            match improved {
+                Some((better, state)) => {
+                    score = better;
+                    current = state;
+                }
+                None => return current,
+            }
+        }
     }
 
     /// Moves the hydrogen from the first to the last atom of `mapping` and
@@ -817,7 +869,8 @@ mod tests {
 
     #[test]
     fn enumeration_lists_each_tautomer_once() {
-        assert_eq!(tautomers("CC(=O)NC"), 2);
+        // Amide, imidic acid and the enol of the methyl.
+        assert_eq!(tautomers("CC(=O)NC"), 3);
         // Urea: the amide and one imidic acid per nitrogen.
         assert_eq!(tautomers("NC(=O)N"), 3);
     }

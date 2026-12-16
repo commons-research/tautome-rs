@@ -27,6 +27,8 @@ pub(super) enum Test {
     Ring,
     /// `rn`: the smallest SSSR ring through the atom has `n` atoms.
     RingSize(u8),
+    /// `R{min-max}`: the number of rings of the symmetrised SSSR through the atom.
+    RingCount(u8, u8),
     /// `z{min-max}`: the number of heteroatom neighbours (not carbon, not hydrogen).
     Heteroatoms(u8, u8),
     /// `$(...)`: the atom has a distinct neighbour for each `(bond, atom)` entry.
@@ -42,7 +44,7 @@ impl Test {
     /// Whether the test reads what [`Graph::perceive`] sets.
     fn perceived(&self) -> bool {
         match self {
-            Self::Aromatic | Self::Ring | Self::RingSize(_) => true,
+            Self::Aromatic | Self::Ring | Self::RingSize(_) | Self::RingCount(..) => true,
             Self::Neighbours(wanted) => wanted.iter().any(|(_, test)| test.perceived()),
             Self::Not(test) => test.perceived(),
             Self::And(tests) | Self::Or(tests) => tests.iter().any(Self::perceived),
@@ -66,6 +68,14 @@ impl Test {
             Self::Aromatic => data.aromatic,
             Self::Ring => data.in_ring,
             Self::RingSize(size) => data.ring_size == *size,
+            Self::RingCount(min, max) => {
+                let count = graph
+                    .rings
+                    .iter()
+                    .filter(|ring| ring.atoms.contains(&atom))
+                    .count();
+                (usize::from(*min)..=usize::from(*max)).contains(&count)
+            }
             Self::Heteroatoms(min, max) => {
                 let count = graph
                     .neighbours(atom)
