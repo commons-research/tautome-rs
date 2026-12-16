@@ -78,6 +78,128 @@ fn amide_and_imidic_acid_forms_share_one_fingerprint_without_any_option() {
     }
 }
 
+/// (canonical form, other tautomer) for the 1,3 shifts of #22; RDKit's canonical tautomer of both is
+/// the first form.
+const KETO_ENOL_PAIRS: &[(&str, &str)] = &[
+    ("CC(C)=O", "CC(O)=C"),
+    ("O=C1CCCCC1", "OC1=CCCCC1"),
+    ("CC(=O)CC(C)=O", "CC(O)=CC(C)=O"),
+    ("CC(=O)CC(C)=O", "CC(=O)C=C(C)O"),
+    ("CC(=O)C", "C=C(C)O"),
+    ("CC(=O)OC", "C=C(O)OC"),
+    ("CC(=O)N(C)C", "C=C(O)N(C)C"),
+    ("CC(=O)NC", "C=C(O)NC"),
+    ("CC(=O)Cc1ccccc1", "CC(O)=Cc1ccccc1"),
+];
+
+const IMINE_ENAMINE_PAIRS: &[(&str, &str)] = &[
+    ("CC=NC", "C=CNC"),
+    ("CC(C)=NC", "CC(=C)NC"),
+    ("CC=N", "C=CN"),
+];
+
+/// Cyclic enamines stay (RDKit's `special imine f` needs an acyclic C=C).
+const ENAMINE_STAYS: &[&str] = &["C1CCC(NC)=CC1"];
+
+const THIOAMIDE_PAIRS: &[(&str, &str)] = &[
+    ("CC(N)=S", "CC(=N)S"),
+    ("CC(=S)NC", "CC(S)=NC"),
+    ("CC(C)=S", "CC(S)=C"),
+    ("S=C1CCCN1", "SC1=NCCC1"),
+];
+
+/// Aromatic lactam / lactim pairs (RDKit rows 9, 10, covered by the Kekulé form of row 11), with
+/// the canonical lactam first.
+const LACTAM_LACTIM_PAIRS: &[(&str, &str)] = &[
+    ("O=c1cccc[nH]1", "Oc1ccccn1"),
+    ("O=c1cc[nH]c(=O)[nH]1", "Oc1ccnc(O)n1"),
+    ("O=c1cc[nH]c(=O)[nH]1", "O=c1cc[nH]c(O)n1"),
+    ("Nc1nc(=O)c2[nH]cnc2[nH]1", "Nc1nc2[nH]cnc2c(=O)[nH]1"),
+    ("Nc1nc(=O)c2[nH]cnc2[nH]1", "Nc1nc2[nH]cnc2c(O)n1"),
+    ("Cc1ccccn1", "C=C1C=CC=CN1"),
+    ("CN1C=CC(=O)C=C1", "CN1C=CC(=O)C=C1"),
+];
+
+#[test]
+fn aromatic_lactam_and_lactim_forms_share_one_fingerprint() {
+    for &(canonical, other) in LACTAM_LACTIM_PAIRS {
+        let want = fp(canonical, OFF);
+        assert_eq!(fp(canonical, ON), want, "{canonical}");
+        assert_eq!(fp(other, ON), want, "{other}");
+    }
+    assert_eq!(key_count("Oc1ccccn1", OFF, "o_hydroxyl_1"), 1);
+    assert_eq!(key_count("Oc1ccnc(O)n1", ON, "o_hydroxyl_1"), 0);
+}
+
+#[test]
+fn keto_enol_imine_enamine_and_thioamide_forms_share_one_fingerprint() {
+    for &(canonical, other) in KETO_ENOL_PAIRS
+        .iter()
+        .chain(IMINE_ENAMINE_PAIRS)
+        .chain(THIOAMIDE_PAIRS)
+    {
+        let want = fp(canonical, OFF);
+        assert_eq!(fp(canonical, ON), want, "{canonical} is already canonical");
+        assert_eq!(fp(other, ON), want, "{other}");
+    }
+}
+
+#[test]
+fn rdkit_keeps_enamines_the_table_does_not_move() {
+    for smiles in ENAMINE_STAYS {
+        assert_eq!(fp(smiles, ON), fp(smiles, OFF), "{smiles}");
+    }
+    // Dehydroamino acids become N-acylimines, as in RDKit.
+    assert_eq!(
+        fp("CC(=O)NC(=CC)C(=O)OC", ON),
+        fp("CCC(=NC(C)=O)C(=O)OC", OFF)
+    );
+}
+
+#[test]
+fn the_canonical_form_of_a_1_3_shift_is_observable_through_custom_keys() {
+    // Ketone beats enol, imine beats enamine, thioamide beats imidothioic acid.
+    assert_eq!(matches("CC(O)=C", ON, "[CX3](=O)[CH3]"), 2);
+    assert_eq!(matches("CC(O)=C", OFF, "[CX3](=O)[CH3]"), 0);
+    assert_eq!(matches("C=CNC", ON, "[CX3H1](=[NX2]C)[CH3]"), 1);
+    assert_eq!(matches("CC(=N)S", ON, "[CX3](=S)[NX3H2]"), 1);
+    // Both enol OHs of a diketone go back to carbonyls.
+    assert_eq!(key_count("OC(C)=CC(O)=C", ON, "o_hydroxyl_1"), 0);
+    assert_eq!(key_count("OC(C)=CC(O)=C", OFF, "o_hydroxyl_1"), 2);
+}
+
+#[test]
+fn molecules_without_a_1_3_site_are_untouched() {
+    for smiles in [
+        "CC(C)(C)C(=O)C(C)(C)C",
+        "C=CC=C",
+        "CN(C)C=O",
+        "CC(C)=C(C)C",
+        "CN(C)C=C",
+        "CCOCC",
+    ] {
+        assert_eq!(fp(smiles, ON), fp(smiles, OFF), "{smiles}");
+    }
+}
+
+#[test]
+fn a_long_polyketide_and_poly_enol_stay_bounded_and_deterministic() {
+    // 24 beta-diketone units: one connected region with far more than 1,000 tautomers.
+    let keto = format!("C{}", "C(=O)C".repeat(24));
+    let enol = format!("C{}", "C(O)=C".repeat(24));
+    let first = fp(&keto, ON);
+    assert_eq!(fp(&keto, ON), first);
+    assert_eq!(fp(&enol, ON), fp(&enol, ON));
+    // Independent isolated ketones (one region each) all resolve to the ketone.
+    let separate = (0..40).map(|_| "CC(=O)C").collect::<Vec<_>>().join("OCC");
+    let enols = (0..40).map(|_| "CC(O)=C").collect::<Vec<_>>().join("OCC");
+    assert_eq!(fp(&enols, ON), fp(&separate, OFF));
+    // A mixed poly-amide / poly-enol peptide-like chain.
+    let mixed = format!("N{}CC(=O)O", "CC(=O)NCC(O)=C".repeat(10));
+    let reference = format!("N{}CC(=O)O", "CC(=O)NCC(=O)C".repeat(10));
+    assert_eq!(fp(&mixed, ON), fp(&reference, OFF));
+}
+
 #[test]
 fn normalisation_is_the_default_for_every_constructor() {
     let imidic = "CC(=N)O";
@@ -289,5 +411,59 @@ fn named_lotus_groups_give_the_reference_fingerprints_off_and_one_fingerprint_on
         for member in group.members {
             assert_eq!(fp(member.smiles, ON), amide_form, "{} on", member.inchikey);
         }
+    }
+}
+
+// ---- Ticket #23: 1,5 and longer shifts, heteroaromatic NH migration ----------
+
+/// (form A, form B, RDKit's canonical tautomer of both), through the 1,5 to 1,9
+/// heteroatom shifts and aromatic ring systems.
+const AROMATIC_PAIRS: &[(&str, &str, &str)] = &[
+    // 4-pyridone / 4-hydroxypyridine
+    ("O=c1cc[nH]cc1", "Oc1ccncc1", "O=c1cc[nH]cc1"),
+    ("O=C1C=CNC=C1", "OC1=CC=NC=C1", "O=c1cc[nH]cc1"),
+    // 4-quinolone / 4-hydroxyquinoline
+    (
+        "Cc1cc(O)c2c(n1)cccc2",
+        "Cc1cc(=O)c2ccccc2[nH]1",
+        "Cc1cc(=O)c2ccccc2[nH]1",
+    ),
+    // enol-imine / keto-enamine (1,5 shift through a benzene ring)
+    ("Oc1ccccc1C=NC", "O=C1C=CC=CC1=CNC", "CN=Cc1ccccc1O"),
+    (
+        "Oc1ccc2ccccc2c1C=NC",
+        "O=C1C=Cc2ccccc2C1=CNC",
+        "CN=Cc1c(O)ccc2ccccc12",
+    ),
+    // phenol / cyclohexadienone (1,5 keto/enol)
+    ("Oc1ccccc1", "O=C1C=CCC=C1", "Oc1ccccc1"),
+    // 1,7 and 1,9 shifts through a conjugated chain
+    (
+        "Oc1ccc(C=CC=O)cc1",
+        "O=C1C=CC(=CC=CO)C=C1",
+        "O=CC=Cc1ccc(O)cc1",
+    ),
+    // pyridone next to a hydroxyl
+    ("O=C1C=C(O)C=CN1", "Oc1ccnc(O)c1", "O=c1cc(O)cc[nH]1"),
+    // hydroxypurine
+    (
+        "O=c1[nH]cnc2[nH]cnc12",
+        "Oc1ncnc2[nH]cnc12",
+        "O=c1[nH]cnc2[nH]cnc12",
+    ),
+    // furanone: tetronic acid and its 2-enol (RDKit rows 19 and 20)
+    (
+        "CC1(C)OC(=O)CC1=O",
+        "CC1(C)OC(O)=CC1=O",
+        "CC1(C)OC(=O)CC1=O",
+    ),
+];
+
+#[test]
+fn aromatic_and_longer_shift_forms_share_the_fingerprint_of_rdkits_canonical_tautomer() {
+    for &(a, b, canonical) in AROMATIC_PAIRS {
+        let want = fp(canonical, OFF);
+        assert_eq!(fp(a, ON), want, "{a}");
+        assert_eq!(fp(b, ON), want, "{b}");
     }
 }

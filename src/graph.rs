@@ -7,11 +7,11 @@
 use elements_rs::Element;
 use smiles_rs::Smiles;
 use smiles_rs::bond::Bond;
-use smiles_rs::prelude::{AromaticityAssignment, AromaticityPolicy};
+use smiles_rs::prelude::{AromaticityPolicy, KekulizationMode};
 
 use crate::rewrite::other_end;
 
-/// Bond order as parsed; aromatic bonds keep the order written in the input.
+/// Bond order; aromatic bonds hold the order of a Kekulé structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Order {
     Single,
@@ -38,6 +38,14 @@ impl Order {
     }
 }
 
+const fn order_of(bond: Bond) -> Order {
+    match bond {
+        Bond::Double => Order::Double,
+        Bond::Triple | Bond::Quadruple => Order::Triple,
+        Bond::Single | Bond::Up | Bond::Down => Order::Single,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct AtomData {
     pub(super) element: Option<Element>,
@@ -46,13 +54,19 @@ pub(super) struct AtomData {
     pub(super) hydrogens: u8,
     pub(super) aromatic: bool,
     pub(super) in_ring: bool,
+    /// Size of the smallest ring of the symmetrised SSSR through the atom; 0 outside rings.
+    pub(super) ring_size: u8,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct BondData {
+    /// Kekulé order once [`Graph::perceive`] has run; as parsed before.
     pub(super) order: Order,
     pub(super) aromatic: bool,
     pub(super) in_ring: bool,
+    /// Before perception only: a conjugated bond that some Kekulé structure
+    /// of the molecule may give either order.
+    pub(super) loose: bool,
 }
 
 /// One ring of the symmetrised SSSR.
@@ -73,11 +87,13 @@ pub(super) struct Graph {
     offsets: Vec<usize>,
     adjacent: Vec<(usize, usize)>,
     pub(super) rings: Vec<Ring>,
+    /// Aromaticity, rings and Kekulé orders are not perceived yet, so tests that
+    /// depend on them hold, to find every site that perception could leave.
+    pub(super) coarse: bool,
 }
 
 impl Graph {
-    /// Reads `smiles`. Aromaticity is taken as written until [`Self::perceive`]
-    /// replaces it; ring information is empty until then.
+    /// Reads `smiles`. The graph is [coarse](Self::coarse) until [`Self::perceive`].
     pub(super) fn new(smiles: &Smiles) -> Self {
         let atom_count = smiles.nodes().len();
         let atoms = smiles
@@ -94,6 +110,7 @@ impl Graph {
                 },
                 aromatic: atom.aromatic(),
                 in_ring: false,
+                ring_size: 0,
             })
             .collect();
         let mut bonds = Vec::new();
@@ -106,13 +123,10 @@ impl Graph {
                 let other = other_end(edge, atom);
                 let bond = if other > atom {
                     bonds.push(BondData {
-                        order: match edge.bond() {
-                            Bond::Double => Order::Double,
-                            Bond::Triple | Bond::Quadruple => Order::Triple,
-                            Bond::Single | Bond::Up | Bond::Down => Order::Single,
-                        },
+                        order: order_of(edge.bond()),
                         aromatic: edge.descriptor().is_aromatic(),
                         in_ring: false,
+                        loose: false,
                     });
                     ends.push((atom, other));
                     bonds.len() - 1
@@ -126,28 +140,62 @@ impl Graph {
             }
         }
         offsets.push(adjacent.len());
-        Self {
+        let mut graph = Self {
             atoms,
             bonds,
             ends,
             offsets,
             adjacent,
             rings: Vec::new(),
+            coarse: true,
+        };
+        graph.mark_loose_bonds();
+        graph
+    }
+
+    /// A bond between two atoms that each have a double or aromatic bond can be
+    /// single in one Kekulé structure and double in another.
+    fn mark_loose_bonds(&mut self) {
+        let pi: Vec<bool> = (0..self.atom_count())
+            .map(|atom| {
+                self.neighbours(atom).iter().any(|&(_, bond)| {
+                    self.bonds[bond].aromatic || self.bonds[bond].order != Order::Single
+                })
+            })
+            .collect();
+        for bond in 0..self.bonds.len() {
+            let (a, b) = self.ends[bond];
+            self.bonds[bond].loose = self.bonds[bond].aromatic || (pi[a] && pi[b]);
         }
     }
 
-    /// Replaces aromaticity by RDKit's default model, as smarts-rs does when
-    /// it prepares a target, and records rings.
-    pub(super) fn perceive(&mut self, smiles: &Smiles) {
-        for atom in &mut self.atoms {
-            atom.aromatic = false;
-            atom.in_ring = false;
+    /// Replaces aromaticity by RDKit's default model, as smarts-rs does when it
+    /// prepares a target, gives aromatic bonds the orders of a Kekulé structure
+    /// that depends only on the molecule, and records rings. Fails when the
+    /// aromatic system has no Kekulé structure.
+    pub(super) fn perceive(&mut self, smiles: &Smiles) -> Result<(), ()> {
+        let perception = smiles
+            .perceive_aromaticity_for(AromaticityPolicy::RdkitDefault)
+            .map_err(|_| ())?;
+        let kekule = perception
+            .aromaticized()
+            .kekulize_with(KekulizationMode::Standalone)
+            .map_err(|_| ())?;
+        let assignment = perception.assignment();
+        self.coarse = false;
+        for atom in 0..self.atom_count() {
+            self.atoms[atom].aromatic = assignment.atom_ids().binary_search(&atom).is_ok();
         }
-        for bond in &mut self.bonds {
-            bond.aromatic = false;
-            bond.in_ring = false;
+        for bond in 0..self.bonds.len() {
+            let (a, b) = self.ends[bond];
+            let aromatic = assignment.bond_edges().binary_search(&[a, b]).is_ok();
+            self.bonds[bond].aromatic = aromatic;
+            self.bonds[bond].loose = false;
+            let edge = kekule
+                .edge_for_node_pair((a, b))
+                .expect("kekulisation keeps bonds");
+            self.bonds[bond].order = order_of(edge.bond());
         }
-        self.mark_aromatic(&smiles.aromaticity_assignment_for(AromaticityPolicy::RdkitDefault));
 
         let membership = smiles.ring_membership();
         for &atom in membership.atom_ids() {
@@ -177,33 +225,41 @@ impl Graph {
                 }
             })
             .collect();
+        for ring in &self.rings {
+            let size = u8::try_from(ring.atoms.len()).unwrap_or(u8::MAX);
+            for &atom in &ring.atoms {
+                let data = &mut self.atoms[atom];
+                data.ring_size = if data.ring_size == 0 {
+                    size
+                } else {
+                    data.ring_size.min(size)
+                };
+            }
+        }
+        Ok(())
     }
 
-    /// Flags the atoms and bonds of `assignment` aromatic, keeping flags already set.
-    pub(super) fn mark_aromatic(&mut self, assignment: &AromaticityAssignment) {
-        for &atom in assignment.atom_ids() {
-            self.atoms[atom].aromatic = true;
+    /// Sets the aromatic flags of `atoms` and `bonds` from `assignment`, whose
+    /// atom ids are positions in `kept`, the sorted atoms of the graph that
+    /// were perceived.
+    pub(super) fn set_aromaticity(
+        &mut self,
+        atoms: &[usize],
+        bonds: &[usize],
+        kept: &[usize],
+        assignment: &smiles_rs::prelude::AromaticityAssignment,
+    ) {
+        let position = |atom: usize| kept.binary_search(&atom).expect("perceived atoms are kept");
+        for &atom in atoms {
+            self.atoms[atom].aromatic =
+                assignment.atom_ids().binary_search(&position(atom)).is_ok();
         }
-        for &[a, b] in assignment.bond_edges() {
-            let bond = self.bond_between(a, b).expect("aromatic bonds are bonds");
-            self.bonds[bond].aromatic = true;
-        }
-    }
-
-    /// Aromatic flags of all atoms and bonds, to restore with [`Self::restore_aromaticity`].
-    pub(super) fn aromaticity(&self) -> (Vec<bool>, Vec<bool>) {
-        (
-            self.atoms.iter().map(|atom| atom.aromatic).collect(),
-            self.bonds.iter().map(|bond| bond.aromatic).collect(),
-        )
-    }
-
-    pub(super) fn restore_aromaticity(&mut self, (atoms, bonds): (Vec<bool>, Vec<bool>)) {
-        for (atom, aromatic) in self.atoms.iter_mut().zip(atoms) {
-            atom.aromatic = aromatic;
-        }
-        for (bond, aromatic) in self.bonds.iter_mut().zip(bonds) {
-            bond.aromatic = aromatic;
+        for &bond in bonds {
+            let (a, b) = self.ends[bond];
+            self.bonds[bond].aromatic = assignment
+                .bond_edges()
+                .binary_search(&[position(a), position(b)])
+                .is_ok();
         }
     }
 
