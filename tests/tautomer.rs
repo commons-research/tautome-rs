@@ -29,7 +29,10 @@ fn key_count(smiles: &str, normalisation: TautomerNormalisation, key: &str) -> u
     fp(smiles, normalisation)[position]
 }
 
-/// Counts as sparse `(position, count)` pairs; every other position is 0.
+/// Counts as sparse `(position, count)` pairs.
+type Counts = &'static [(usize, usize)];
+
+/// The Fingerprint of `sparse` counts; every other position is 0.
 fn dense(sparse: &[(usize, usize)]) -> Vec<usize> {
     let mut counts = vec![0; 39];
     for &(position, count) in sparse {
@@ -45,36 +48,91 @@ fn matches(smiles: &str, normalisation: TautomerNormalisation, smarts: &str) -> 
     set.fingerprint(&molecule)[0]
 }
 
-/// (amide form, imidic acid form) written differently, from the issue's textbook pairs.
-const AMIDE_IMIDIC_PAIRS: &[(&str, &str)] = &[
-    ("CC(N)=O", "CC(=N)O"),
-    ("CC(=O)NC", "CC(O)=NC"),
-    ("NCC(=O)NCC(=O)O", "NCC(O)=NCC(=O)O"),
-    ("CC(N)C(=O)NC(C)C(=O)O", "CC(N)C(O)=NC(C)C(=O)O"),
-    ("NC(Cc1ccccc1)C(=O)NCC(=O)O", "NC(Cc1ccccc1)C(O)=NCC(=O)O"),
-    ("O=C1CCCN1", "OC1=NCCC1"),
-    ("CC(=O)NCCc1ccccc1", "CC(O)=NCCc1ccccc1"),
-    ("COC(N)=O", "COC(=N)O"),
-    ("COC(=O)NC", "COC(O)=NC"),
-    ("CC(NC=O)C(=O)O", "CC(N=CO)C(=O)O"),
-    ("O=CNCC(=O)O", "OC=NCC(=O)O"),
-    ("CC(C)(C)C(N)C(=O)NC", "CC(C)(C)C(N)C(O)=NC"),
+/// (amide form, imidic acid form, Fingerprint of the amide as sparse counts) written
+/// differently, from the issue's textbook pairs. The counts are those of the reference
+/// implementation, which reads the amide as written.
+const AMIDE_IMIDIC_PAIRS: &[(&str, &str, Counts)] = &[
+    ("CC(N)=O", "CC(=N)O", &[(17, 1), (19, 1), (20, 1), (27, 1)]),
+    ("CC(=O)NC", "CC(O)=NC", &[(17, 1), (19, 1), (20, 2)]),
+    (
+        "NCC(=O)NCC(=O)O",
+        "NCC(O)=NCC(=O)O",
+        &[(3, 2), (17, 3), (19, 2), (27, 1)],
+    ),
+    (
+        "CC(N)C(=O)NC(C)C(=O)O",
+        "CC(N)C(O)=NC(C)C(=O)O",
+        &[(3, 2), (17, 3), (18, 2), (19, 4), (20, 2), (27, 1)],
+    ),
+    (
+        "NC(Cc1ccccc1)C(=O)NCC(=O)O",
+        "NC(Cc1ccccc1)C(O)=NCC(=O)O",
+        &[
+            (3, 2),
+            (10, 1),
+            (13, 1),
+            (14, 1),
+            (15, 1),
+            (16, 3),
+            (17, 3),
+            (19, 10),
+            (27, 1),
+            (34, 1),
+        ],
+    ),
+    ("O=C1CCCN1", "OC1=NCCC1", &[(12, 1), (17, 1), (19, 3)]),
+    (
+        "CC(=O)NCCc1ccccc1",
+        "CC(O)=NCCc1ccccc1",
+        &[
+            (10, 1),
+            (14, 1),
+            (15, 1),
+            (16, 3),
+            (17, 1),
+            (19, 9),
+            (20, 1),
+            (34, 1),
+        ],
+    ),
+    ("COC(N)=O", "COC(=N)O", &[(20, 1), (27, 1)]),
+    ("COC(=O)NC", "COC(O)=NC", &[(20, 2)]),
+    (
+        "CC(NC=O)C(=O)O",
+        "CC(N=CO)C(=O)O",
+        &[(3, 1), (17, 2), (18, 1), (19, 2), (20, 1)],
+    ),
+    ("O=CNCC(=O)O", "OC=NCC(=O)O", &[(3, 1), (17, 2), (19, 1)]),
+    (
+        "CC(C)(C)C(N)C(=O)NC",
+        "CC(C)(C)C(N)C(O)=NC",
+        &[(16, 3), (17, 1), (18, 6), (19, 5), (20, 4), (27, 1)],
+    ),
     // The imidic acid's nitrogen becomes a donor once it takes the hydrogen: the
     // region grows to the second carbonyl.
-    ("CC(=O)NC(C)=O", "CC(O)=NC(C)=O"),
-    ("NC(=O)NC", "N=C(O)NC"),
-    ("NC(=O)NC", "NC(O)=NC"),
+    (
+        "CC(=O)NC(C)=O",
+        "CC(O)=NC(C)=O",
+        &[(17, 2), (19, 2), (20, 2)],
+    ),
+    ("NC(=O)NC", "N=C(O)NC", &[(20, 1), (27, 1)]),
+    ("NC(=O)NC", "NC(O)=NC", &[(20, 1), (27, 1)]),
     // Explicit hydrogens are folded before normalisation.
-    ("[H]N([H])C(C)=O", "[H]OC(C)=N[H]"),
+    (
+        "[H]N([H])C(C)=O",
+        "[H]OC(C)=N[H]",
+        &[(17, 1), (19, 1), (20, 1), (27, 1)],
+    ),
 ];
 
 #[test]
 fn amide_and_imidic_acid_forms_share_one_fingerprint_without_any_option() {
-    for &(amide, imidic) in AMIDE_IMIDIC_PAIRS {
-        let want = fingerprint(amide).unwrap();
+    for &(amide, imidic, counts) in AMIDE_IMIDIC_PAIRS {
+        let want = dense(counts);
         assert_eq!(fingerprint(imidic).unwrap(), want, "{imidic}");
         // The amide is the canonical tautomer, so it is unchanged by normalisation.
-        assert_eq!(fp(amide, OFF), want, "{amide}");
+        assert_eq!(fingerprint(amide).unwrap(), want, "{amide}");
+        assert_eq!(fp(amide, OFF), want, "{amide} off");
     }
 }
 
@@ -183,13 +241,14 @@ fn molecules_without_a_1_3_site_are_untouched() {
 }
 
 #[test]
-fn a_long_polyketide_and_poly_enol_stay_bounded_and_deterministic() {
+fn a_long_polyketide_and_poly_enol_stay_bounded_and_resolve_to_the_ketone() {
     // 24 beta-diketone units: one connected region with far more than 1,000 tautomers.
     let keto = format!("C{}", "C(=O)C".repeat(24));
     let enol = format!("C{}", "C(O)=C".repeat(24));
-    let first = fp(&keto, ON);
-    assert_eq!(fp(&keto, ON), first);
-    assert_eq!(fp(&enol, ON), fp(&enol, ON));
+    let ketone = dense(&[(17, 48), (18, 2), (19, 48), (20, 2)]);
+    assert_eq!(fp(&keto, OFF), ketone);
+    assert_eq!(fp(&keto, ON), ketone);
+    assert_eq!(fp(&enol, ON), ketone);
     // Independent isolated ketones (one region each) all resolve to the ketone.
     let separate = (0..40).map(|_| "CC(=O)C").collect::<Vec<_>>().join("OCC");
     let enols = (0..40).map(|_| "CC(O)=C").collect::<Vec<_>>().join("OCC");
@@ -250,7 +309,9 @@ fn opting_out_reproduces_the_reference_counts_of_the_written_tautomer() {
 }
 
 #[test]
-fn molecules_without_a_mobile_hydrogen_site_fingerprint_identically_in_both_modes() {
+fn already_canonical_molecules_fingerprint_identically_in_both_modes() {
+    // RDKit's canonical tautomer of each is the molecule itself; some have mobile
+    // hydrogens (the enol of a ketone, the imidic acid of an amide) that score lower.
     let molecules = [
         "c1ccccc1",
         "CC(=O)CC=O",
@@ -286,9 +347,11 @@ fn the_canonical_tautomer_is_observable_through_custom_keys() {
 #[test]
 fn tied_tautomers_resolve_to_the_same_form_whatever_the_input() {
     // N-methylacetamidine: the two forms score equally; the tie-break is by canonical SMILES.
-    let one = matches("CC(=N)NC", ON, "[NX2H1]");
-    let other = matches("CC(N)=NC", ON, "[NX2H1]");
-    assert_eq!(one, other);
+    // Both resolve to RDKit's form, `CN=C(C)N`, whose nitrogens have no `=NH`.
+    assert_eq!(matches("CC(=N)NC", ON, "[NX2H1]"), 0);
+    assert_eq!(matches("CC(N)=NC", ON, "[NX2H1]"), 0);
+    assert_eq!(matches("CC(=N)NC", ON, "[NX3H2]"), 1);
+    assert_eq!(matches("CC(N)=NC", ON, "[NX3H2]"), 1);
     assert_eq!(fp("CC(=N)NC", ON), fp("CC(N)=NC", ON));
     // A symmetric acid keeps its input hydrogen placement.
     assert_eq!(fp("CC(=O)O", ON), fp("CC(O)=O", OFF));
@@ -386,14 +449,19 @@ fn batch_functions_take_the_normalisation_option() {
         .iter()
         .position(|k| k.id() == "o_hydroxyl_1")
         .unwrap();
-    assert_eq!(on[0].as_ref().unwrap(), on[2].as_ref().unwrap());
+    let amide = dense(&[(17, 1), (19, 1), (20, 1), (27, 1)]);
+    assert_eq!(on[0].as_ref().unwrap(), &amide);
+    assert_eq!(on[2].as_ref().unwrap(), &amide);
     assert_eq!(off[0].as_ref().unwrap()[hydroxyls], 1);
-    assert_eq!(off[2].as_ref().unwrap()[hydroxyls], 0);
+    assert_eq!(off[2].as_ref().unwrap(), &amide);
     assert!(on[1].is_err() && off[1].is_err());
 
     let on = default_set().fingerprints_with_coverage(&smiles, OverlapAllowance::ALL, ON);
     let off = default_set().fingerprints_with_coverage(&smiles, OverlapAllowance::ALL, OFF);
-    assert_eq!(on[0].as_ref().unwrap(), on[2].as_ref().unwrap());
+    let (amide_counts, amide_coverage) = off[2].as_ref().unwrap();
+    assert_eq!(amide_counts, &amide);
+    assert_eq!(on[0].as_ref().unwrap(), &(amide.clone(), *amide_coverage));
+    assert_eq!(on[2].as_ref().unwrap(), &(amide, *amide_coverage));
     assert_ne!(off[0].as_ref().unwrap(), off[2].as_ref().unwrap());
 }
 
@@ -554,20 +622,25 @@ fn the_kekule_structure_of_the_input_does_not_change_the_result() {
 #[test]
 fn tied_azole_nh_tautomers_resolve_to_one_form_whatever_the_input() {
     // The NH of an azole can sit on either nitrogen at equal score; RDKit breaks the tie by its
-    // own canonical SMILES, which is not reproduced, so only the agreement of the inputs is pinned.
+    // own canonical SMILES, which is not reproduced: it keeps the NH away from the substituted
+    // carbon (probe count 0), the tie-break here puts it next to it (probe count 1). Pinned is
+    // that both inputs resolve to this crate's form.
     let pairs = [
         ("Cc1c[nH]cn1", "Cc1cnc[nH]1", "[nH]c[CH3]"),
         ("Cc1cc[nH]n1", "Cc1ccn[nH]1", "[nH]c[CH3]"),
         ("Nc1ccnc(O)n1", "Nc1cc[nH]c(=O)n1", "[nH]c[NH2]"),
     ];
     for (a, b, probe) in pairs {
-        assert_eq!(matches(a, ON, probe), matches(b, ON, probe), "{a} {b}");
+        assert_eq!(matches(a, ON, probe), 1, "{a}");
+        assert_eq!(matches(b, ON, probe), 1, "{b}");
         assert_eq!(fp(a, ON), fp(b, ON), "{a} {b}");
     }
 }
 
 #[test]
-fn molecules_without_a_mobile_hydrogen_site_in_an_aromatic_system_are_unchanged() {
+fn already_canonical_molecules_with_aromatic_systems_are_unchanged() {
+    // RDKit's canonical tautomer of each is the molecule itself; the phenol, the enone and the
+    // aldehyde have mobile hydrogens that score lower.
     let molecules = [
         "O=C1C=CC(=O)C=C1",
         "c1ccc2ncccc2c1",
@@ -864,9 +937,12 @@ fn lotus_groups_with_aromatic_shifts_give_one_fingerprint_on_and_rdkits_canonica
 /// Forms of one LOTUS molecule (same InChIKey first block) that a search over regions and caps
 /// handles differently once it starts from different forms: porphyrin and chlorin macrocycles
 /// whose enumeration hits the caps, and macrocyclic peptides written as amides or imidic acids.
-const FORMS: &[(&str, &[&str])] = &[
+/// The counts are the Fingerprint of the one canonical form, pinned from this crate's output
+/// because RDKit reaches its own caps on these molecules.
+const FORMS: &[(&str, Counts, &[&str])] = &[
     (
         "KSFOVUSSGSKXFI",
+        &[(12, 4), (16, 28), (17, 4), (18, 9), (19, 34), (20, 5)],
         &[
             r#"CC1=C(C2=CC3=NC(=CC4=C(C(=C(N4)C=C5C(=C(C(=N5)C=C1N2)C=C)C)C=C)C)C(=C3CCC(=O)O)C)CCC(=O)O"#,
             r#"CC1=C(C2=CC3=C(C(=C(N3)C=C4C(=C(C(=N4)C=C5C(=C(C(=N5)C=C1N2)C)CCC(=O)O)CCC(=O)O)C)C=C)C)C=C"#,
@@ -875,6 +951,15 @@ const FORMS: &[(&str, &[&str])] = &[
     (
         "NSFSLUUZQIAOOX",
         &[
+            (12, 4),
+            (16, 35),
+            (17, 6),
+            (18, 10),
+            (19, 35),
+            (20, 7),
+            (33, 1),
+        ],
+        &[
             r#"C=Cc1c(C)c2cc3nc(c4c5[nH]c(cc6nc(cc1[nH]2)C(C)=C6CC)c(C)c5C(=O)[C@@H]4C(=O)OC)[C@@H](CCC(=O)O)[C@@H]3C"#,
             r#"CCC1=C2C=C3C(=C4C(=O)[C@@H](C(=C5[C@H]([C@@H](C(=N5)C=C6C(=C(C(=CC(=C1C)N2)N6)C=C)C)C)CCC(=O)O)C4=N3)C(=O)OC)C"#,
         ],
@@ -882,12 +967,44 @@ const FORMS: &[(&str, &[&str])] = &[
     (
         "DEEOVDONDDERBX",
         &[
+            (3, 12),
+            (9, 1),
+            (10, 2),
+            (12, 2),
+            (13, 1),
+            (14, 1),
+            (15, 1),
+            (16, 12),
+            (17, 25),
+            (18, 9),
+            (19, 68),
+            (20, 7),
+            (27, 4),
+            (30, 1),
+            (34, 2),
+        ],
+        &[
             r#"C[C@H]1[C@@H]2C(=O)N[C@H](C(=O)N[C@H](C(=O)N[C@H]3CSC[C@H](C(=O)N[C@@H](CS1)C(=O)NC(=C)C(=O)N[C@H](C(=O)NCC(=O)N4CCC[C@H]4C(=O)N[C@H](C(=O)N2)CC(C)C)CC5=CC=CC=C5)NC(=O)[C@@H](NC(=O)[C@@H](NC(=O)[C@H](CS[C@H]([C@@H](NC(=O)[C@@H](NC(=O)CNC(=O)[C@@H](NC3=O)CC(=O)O)CC(=O)N)C(=O)N[C@@H](CCCCN)C(=O)O)C)N)C(C)C)CCC(=O)N)CO)CC6=CNC7=CC=CC=C76"#,
             r#"C[C@H]1[C@H]2C(=N[C@H](C(=N[C@@H](C(=N[C@@H]3CSC[C@H](C(=N[C@@H](CS1)C(=NC(=C)C(=N[C@@H](C(=NCC(=O)N4CCC[C@H]4C(=N[C@@H](C(=N2)O)CC(C)C)O)O)CC5=CC=CC=C5)O)O)O)N=C([C@@H](N=C([C@@H](N=C([C@@H](CS[C@H]([C@H](N=C([C@H](N=C(CN=C([C@@H](N=C3O)CC(=O)O)O)O)CC(=N)O)O)C(=N[C@H](CCCCN)C(=O)O)O)C)N)O)C(C)C)O)CCC(=N)O)O)O)CO)O)CC6=CNC7=CC=CC=C76)O"#,
         ],
     ),
     (
         "IPZGNBNNEDCXBK",
+        &[
+            (3, 6),
+            (10, 5),
+            (14, 6),
+            (15, 6),
+            (16, 19),
+            (17, 40),
+            (18, 7),
+            (19, 92),
+            (20, 6),
+            (24, 2),
+            (27, 4),
+            (30, 9),
+            (34, 6),
+        ],
         &[
             r#"C[C@@H]1[C@@H](C(=N[C@@H](C(=N[C@@H](C(=N[C@@H](C(=N[C@H](C(=N[C@@H](C(=N[C@H](C(=N[C@H](C(=N[C@@H](C(=N[C@H](C(=N[C@@H](C(=N[C@H](C(=NCC(=N[C@H](C(=N[C@@H](C(=N[C@H](C(=O)O1)C2=CC=C(C=C2)O)O)C)O)CC3CNC(=N)N3)O)O)C4=CC(=C(C(=C4)Cl)O)Cl)O)CO)O)C5=CC=C(C=C5)O)O)CC6CNC(=N)N6)O)CCCNC(=N)O)O)[C@H](C)O)O)C7=CC=C(C=C7)O)O)C8=CC=C(C=C8)O)O)[C@@H](C)O)O)CCCN)O)C9=CC=C(C=C9)O)O)N=C([C@H](CC(=O)O)N=C(/C=C\C=C\CCCCC(C)C)O)O"#,
             r#"CC1C(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NC(C(=O)NCC(=O)NC(C(=O)NC(C(=O)NC(C(=O)O1)C2=CC=C(C=C2)O)C)CC3CNC(=N3)N)C4=CC(=C(C(=C4)Cl)O)Cl)CO)C5=CC=C(C=C5)O)CC6CNC(=N6)N)CCCNC(=O)N)C(C)O)C7=CC=C(C=C7)O)C8=CC=C(C=C8)O)C(C)O)CCCN)C9=CC=C(C=C9)O)NC(=O)C(CC(=O)O)NC(=O)/C=C/C=C/CCCCC(C)C"#,
@@ -897,9 +1014,9 @@ const FORMS: &[(&str, &[&str])] = &[
 
 #[test]
 fn forms_of_one_molecule_share_one_fingerprint_where_the_search_has_caps_or_regions() {
-    for (name, forms) in FORMS {
-        let want = fp(forms[0], ON);
-        for form in &forms[1..] {
+    for (name, counts, forms) in FORMS {
+        let want = dense(counts);
+        for form in *forms {
             assert_eq!(fp(form, ON), want, "{name}");
         }
     }
@@ -911,9 +1028,12 @@ fn an_imidic_acid_and_its_amide_normalise_to_one_molecule_next_to_a_conjugated_c
     // dienoyl amide is an imidic acid: a search that starts from each form sees different regions.
     let amide = "CC(C)CCCC=CC=CC(=O)NC(CC(=O)O)C(=O)NC";
     let imidic = "CC(C)CCCC=CC=CC(O)=NC(CC(=O)O)C(O)=NC";
-    let canonical = |smiles: &str| {
+    // The diene and the carbonyl end up apart in the canonical form; RDKit's own canonical
+    // tautomer scores one point higher (an N-acylimine at the Asp alpha carbon), so only
+    // this crate's form, which both inputs must reach, is pinned.
+    let want = "CC(C)CCC=CC=CCC(NC(CC(O)=O)C(NC)=O)=O";
+    for smiles in [amide, imidic] {
         let molecule = Molecule::parse(smiles, ON).unwrap();
-        molecule.smiles().canonicalize().render()
-    };
-    assert_eq!(canonical(amide), canonical(imidic));
+        assert_eq!(molecule.smiles().canonicalize().render(), want, "{smiles}");
+    }
 }

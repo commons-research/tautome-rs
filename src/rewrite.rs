@@ -18,16 +18,16 @@ use smiles_rs::bond::{Bond, BondDescriptor};
 #[derive(Debug, Clone)]
 pub(crate) struct Rewrite {
     /// Atoms left out of the output.
-    pub(crate) removed: Vec<bool>,
+    removed: Vec<bool>,
     /// Change of each atom's total hydrogen count. Unbracketed organic-subset
     /// atoms need no count: every edit conserves valence, so the parser
     /// derives the new implicit hydrogens from the bond orders.
-    pub(crate) hydrogen_delta: Vec<i8>,
+    hydrogen_delta: Vec<i8>,
     /// Bond orders that replace the parsed ones, keyed by `(lower, higher)` atom id.
-    pub(crate) bond_orders: HashMap<(usize, usize), Bond>,
+    bond_orders: HashMap<(usize, usize), Bond>,
     /// Write aromatic atoms as non-aromatic ones; `bond_orders` must then give
     /// the order of every aromatic bond (a Kekulé structure).
-    pub(crate) dearomatise: bool,
+    dearomatise: bool,
 }
 
 impl Rewrite {
@@ -38,6 +38,40 @@ impl Rewrite {
             bond_orders: HashMap::new(),
             dearomatise: false,
         }
+    }
+
+    /// Leaves `atom` out of the output.
+    pub(crate) fn remove_atom(&mut self, atom: usize) {
+        self.removed[atom] = true;
+    }
+
+    /// Whether any atom is left out of the output.
+    pub(crate) fn removes_atoms(&self) -> bool {
+        self.removed.contains(&true)
+    }
+
+    /// Leaves out every atom except those of `keep`.
+    pub(crate) fn keep_only(&mut self, keep: &[usize]) {
+        self.removed.fill(true);
+        for &atom in keep {
+            self.removed[atom] = false;
+        }
+    }
+
+    /// Changes the total hydrogen count of `atom` by `delta`.
+    pub(crate) fn add_hydrogens(&mut self, atom: usize, delta: i8) {
+        self.hydrogen_delta[atom] += delta;
+    }
+
+    /// Writes the bond between the atoms `ends`, `(lower, higher)`, with order `bond`.
+    pub(crate) fn set_bond(&mut self, ends: (usize, usize), bond: Bond) {
+        self.bond_orders.insert(ends, bond);
+    }
+
+    /// Writes aromatic atoms as non-aromatic ones; [`Self::set_bond`] must give
+    /// the order of every aromatic bond.
+    pub(crate) fn write_kekule(&mut self) {
+        self.dearomatise = true;
     }
 
     /// The edited molecule: written as text, then parsed.
