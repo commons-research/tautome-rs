@@ -291,3 +291,57 @@ fn named_lotus_groups_give_the_reference_fingerprints_off_and_one_fingerprint_on
         }
     }
 }
+
+// ---- Ticket #23: 1,5 and longer shifts, heteroaromatic NH migration ----------
+
+/// (form A, form B, RDKit's canonical tautomer of both), through the 1,5 to 1,9
+/// heteroatom shifts and aromatic ring systems.
+const AROMATIC_PAIRS: &[(&str, &str, &str)] = &[
+    // 4-pyridone / 4-hydroxypyridine
+    ("O=c1cc[nH]cc1", "Oc1ccncc1", "O=c1cc[nH]cc1"),
+    ("O=C1C=CNC=C1", "OC1=CC=NC=C1", "O=c1cc[nH]cc1"),
+    // 4-quinolone / 4-hydroxyquinoline
+    (
+        "Cc1cc(O)c2c(n1)cccc2",
+        "Cc1cc(=O)c2ccccc2[nH]1",
+        "Cc1cc(=O)c2ccccc2[nH]1",
+    ),
+    // enol-imine / keto-enamine (1,5 shift through a benzene ring)
+    ("Oc1ccccc1C=NC", "O=C1C=CC=CC1=CNC", "CN=Cc1ccccc1O"),
+    (
+        "Oc1ccc2ccccc2c1C=NC",
+        "O=C1C=Cc2ccccc2C1=CNC",
+        "CN=Cc1c(O)ccc2ccccc12",
+    ),
+    // phenol / cyclohexadienone (1,5 keto/enol)
+    ("Oc1ccccc1", "O=C1C=CCC=C1", "Oc1ccccc1"),
+    // 1,7 and 1,9 shifts through a conjugated chain
+    (
+        "Oc1ccc(C=CC=O)cc1",
+        "O=C1C=CC(=CC=CO)C=C1",
+        "O=CC=Cc1ccc(O)cc1",
+    ),
+    // pyridone next to a hydroxyl
+    ("O=C1C=C(O)C=CN1", "Oc1ccnc(O)c1", "O=c1cc(O)cc[nH]1"),
+    // hydroxypurine
+    (
+        "O=c1[nH]cnc2[nH]cnc12",
+        "Oc1ncnc2[nH]cnc12",
+        "O=c1[nH]cnc2[nH]cnc12",
+    ),
+    // furanone: tetronic acid and its 2-enol (RDKit rows 19 and 20)
+    (
+        "CC1(C)OC(=O)CC1=O",
+        "CC1(C)OC(O)=CC1=O",
+        "CC1(C)OC(=O)CC1=O",
+    ),
+];
+
+#[test]
+fn aromatic_and_longer_shift_forms_share_the_fingerprint_of_rdkits_canonical_tautomer() {
+    for &(a, b, canonical) in AROMATIC_PAIRS {
+        let want = fp(canonical, OFF);
+        assert_eq!(fp(a, ON), want, "{a}");
+        assert_eq!(fp(b, ON), want, "{b}");
+    }
+}

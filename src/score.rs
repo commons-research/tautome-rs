@@ -235,7 +235,7 @@ mod tests {
     fn scored(smiles: &str) -> i32 {
         let smiles: Smiles = smiles.parse().unwrap();
         let mut graph = Graph::new(&smiles);
-        graph.perceive(&smiles);
+        graph.perceive(&smiles).unwrap();
         let region = Region::new(&graph, (0..graph.atom_count()).collect());
         score(&graph, &region)
     }
