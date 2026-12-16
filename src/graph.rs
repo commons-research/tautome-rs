@@ -239,6 +239,139 @@ impl Graph {
         Ok(())
     }
 
+    /// The bond orders to change so that the aromatic bonds of `constraints`,
+    /// `(bond, order)` pairs, get their orders in a Kekulé structure of their
+    /// aromatic system; `None` when no structure does. Empty when the current
+    /// one already does.
+    pub(super) fn kekule_changes(
+        &self,
+        constraints: &[(usize, Order)],
+    ) -> Option<Vec<(usize, Order)>> {
+        /// Steps of the search for a structure before it gives up.
+        const BUDGET: usize = 20_000;
+        if constraints
+            .iter()
+            .all(|&(bond, order)| self.bonds[bond].order == order)
+        {
+            return Some(Vec::new());
+        }
+        // The aromatic systems the constraints touch.
+        let mut system = vec![false; self.atom_count()];
+        let mut stack: Vec<usize> = Vec::new();
+        for &(bond, _) in constraints {
+            let (a, b) = self.ends[bond];
+            for atom in [a, b] {
+                if !system[atom] {
+                    system[atom] = true;
+                    stack.push(atom);
+                }
+            }
+        }
+        let mut atoms = Vec::new();
+        while let Some(atom) = stack.pop() {
+            atoms.push(atom);
+            for &(other, bond) in self.neighbours(atom) {
+                if self.bonds[bond].aromatic && !system[other] {
+                    system[other] = true;
+                    stack.push(other);
+                }
+            }
+        }
+        atoms.sort_unstable();
+        // Atoms that take a double bond to another atom of the system.
+        let doubled = |atom: usize| {
+            self.neighbours(atom).iter().any(|&(_, bond)| {
+                self.bonds[bond].aromatic && self.bonds[bond].order == Order::Double
+            })
+        };
+        let mut open: Vec<bool> = vec![false; self.atom_count()];
+        for &atom in &atoms {
+            open[atom] = doubled(atom);
+        }
+        let mut doubles: Vec<usize> = Vec::new();
+        let mut single: Vec<usize> = Vec::new();
+        for &(bond, order) in constraints {
+            let (a, b) = self.ends[bond];
+            if order == Order::Single {
+                single.push(bond);
+            } else if open[a] && open[b] {
+                open[a] = false;
+                open[b] = false;
+                doubles.push(bond);
+            } else {
+                return None;
+            }
+        }
+        let mut budget = BUDGET;
+        if !self.pair_up(&atoms, &mut open, &single, &mut doubles, &mut budget) {
+            return None;
+        }
+        let mut changes = Vec::new();
+        for &atom in &atoms {
+            for &(other, bond) in self.neighbours(atom) {
+                if other > atom && self.bonds[bond].aromatic && system[other] {
+                    let order = if doubles.contains(&bond) {
+                        Order::Double
+                    } else {
+                        Order::Single
+                    };
+                    if order != self.bonds[bond].order {
+                        changes.push((bond, order));
+                    }
+                }
+            }
+        }
+        Some(changes)
+    }
+
+    /// Gives every `open` atom a double bond to another one, over aromatic
+    /// bonds other than `single`; the bonds chosen are added to `doubles`.
+    fn pair_up(
+        &self,
+        atoms: &[usize],
+        open: &mut [bool],
+        single: &[usize],
+        doubles: &mut Vec<usize>,
+        budget: &mut usize,
+    ) -> bool {
+        let Some(&atom) = atoms.iter().find(|&&atom| open[atom]) else {
+            return true;
+        };
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        open[atom] = false;
+        for &(other, bond) in self.neighbours(atom) {
+            if open[other] && self.bonds[bond].aromatic && !single.contains(&bond) {
+                open[other] = false;
+                doubles.push(bond);
+                if self.pair_up(atoms, open, single, doubles, budget) {
+                    return true;
+                }
+                doubles.pop();
+                open[other] = true;
+            }
+        }
+        open[atom] = true;
+        false
+    }
+
+    /// Whether `bond` can satisfy `test`: an aromatic bond that has to be double
+    /// joins atoms that take a double bond in some Kekulé structure. A cheap
+    /// necessary condition that prunes matches before [`Self::kekule_changes`].
+    pub(super) fn can_take_double(&self, bond: usize, test: super::pattern::BondTest) -> bool {
+        if self.coarse || !self.bonds[bond].aromatic || !test.requires_double() {
+            return true;
+        }
+        let (a, b) = self.ends[bond];
+        [a, b].into_iter().all(|atom| {
+            self.neighbours(atom).iter().any(|&(_, other)| {
+                self.bonds[other].aromatic && self.bonds[other].order == Order::Double
+            })
+        })
+    }
+
     /// Sets the aromatic flags of `atoms` and `bonds` from `assignment`, whose
     /// atom ids are positions in `kept`, the sorted atoms of the graph that
     /// were perceived.

@@ -229,6 +229,7 @@ fn hetero_hydrogen_score(graph: &Graph, region: &Region) -> i32 {
 mod tests {
     use smiles_rs::Smiles;
 
+    use super::super::RingSystems;
     use super::*;
 
     /// Score of the whole molecule: a region of every atom.
@@ -236,7 +237,8 @@ mod tests {
         let smiles: Smiles = smiles.parse().unwrap();
         let mut graph = Graph::new(&smiles);
         graph.perceive(&smiles).unwrap();
-        let region = Region::new(&graph, (0..graph.atom_count()).collect());
+        let systems = RingSystems::new(&graph);
+        let region = Region::new(&graph, &systems, (0..graph.atom_count()).collect());
         score(&graph, &region)
     }
 

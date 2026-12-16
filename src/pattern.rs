@@ -130,15 +130,28 @@ pub(super) enum BondTest {
     DoubleOrAromatic,
     /// `=!@`
     DoubleAcyclic,
-    /// `-` on the Kekulé structure RDKit matches its transforms against: the
-    /// order alone decides, aromatic or not.
+    /// `-` as RDKit's transforms read it, on a Kekulé structure of the molecule
+    /// that keeps its aromatic flags: the order decides, aromatic or not. Any
+    /// Kekulé structure of an aromatic system counts, so an aromatic bond
+    /// matches when some structure gives it the order (see [`Graph::kekule_changes`]).
     SingleKekule,
-    /// `=` on the Kekulé structure.
+    /// `=` on a Kekulé structure, as [`Self::SingleKekule`].
     DoubleKekule,
-    /// No bond symbol on the Kekulé structure: single or aromatic.
-    SingleKekuleOrAromatic,
-    /// `=,:` on the Kekulé structure.
-    DoubleKekuleOrAromatic,
+}
+
+impl BondTest {
+    pub(super) const fn requires_double(self) -> bool {
+        matches!(self, Self::DoubleKekule)
+    }
+
+    /// The order a bond has to take in the Kekulé structure.
+    const fn kekule_order(self) -> Option<Order> {
+        match self {
+            Self::SingleKekule => Some(Order::Single),
+            Self::DoubleKekule => Some(Order::Double),
+            _ => None,
+        }
+    }
 }
 
 impl BondTest {
@@ -150,12 +163,10 @@ impl BondTest {
             Self::SingleOrAromatic => single || bond.aromatic,
             Self::DoubleOrAromatic => double || bond.aromatic,
             Self::DoubleAcyclic => double && !bond.in_ring,
-            Self::SingleKekule => matches!(bond.order, Order::Single) || bond.loose,
-            Self::DoubleKekule => matches!(bond.order, Order::Double) || bond.loose,
-            Self::SingleKekuleOrAromatic => {
+            Self::SingleKekule => {
                 matches!(bond.order, Order::Single) || bond.aromatic || bond.loose
             }
-            Self::DoubleKekuleOrAromatic => {
+            Self::DoubleKekule => {
                 matches!(bond.order, Order::Double) || bond.aromatic || bond.loose
             }
         }
@@ -215,10 +226,37 @@ impl Pattern {
         sets.len()
     }
 
+    /// The orders the aromatic bonds of `mapping` must have in the Kekulé
+    /// structure for the pattern to hold.
+    pub(super) fn kekule_constraints(
+        &self,
+        graph: &Graph,
+        mapping: &[usize],
+    ) -> Vec<(usize, Order)> {
+        let mut constraints = Vec::new();
+        for &(earlier, later, test) in self.bonds {
+            if let Some(order) = test.kekule_order() {
+                let bond = graph
+                    .bond_between(mapping[earlier], mapping[later])
+                    .expect("matched atoms are bonded");
+                if graph.bonds[bond].aromatic {
+                    constraints.push((bond, order));
+                }
+            }
+        }
+        constraints
+    }
+
     fn extend(&self, graph: &Graph, mapping: &mut Vec<usize>, found: &mut impl FnMut(&[usize])) {
         let next = mapping.len();
         if next == self.atoms.len() {
-            found(mapping);
+            if graph.coarse
+                || graph
+                    .kekule_changes(&self.kekule_constraints(graph, mapping))
+                    .is_some()
+            {
+                found(mapping);
+            }
             return;
         }
         let &(anchor, _, anchor_test) = self
@@ -229,6 +267,7 @@ impl Pattern {
         for &(candidate, bond) in graph.neighbours(mapping[anchor]) {
             if mapping.contains(&candidate)
                 || !anchor_test.holds(&graph.bonds[bond])
+                || !graph.can_take_double(bond, anchor_test)
                 || !self.atoms[next].holds(graph, candidate)
             {
                 continue;
