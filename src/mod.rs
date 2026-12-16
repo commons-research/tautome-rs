@@ -33,7 +33,7 @@ const MAX_TAUTOMERS: usize = 1000;
 /// RDKit's `maxTransforms` default, per region.
 const MAX_TRANSFORMS: usize = 1000;
 /// Atoms of the longest rule or scoring pattern.
-const MAX_PATTERN_ATOMS: usize = 8;
+const MAX_PATTERN_ATOMS: usize = 11;
 /// Bonds around a region that a tie-break between tautomers looks at.
 const TIE_BREAK_RADIUS: usize = 3;
 
@@ -46,7 +46,10 @@ pub(crate) fn canonical(smiles: Smiles) -> Smiles {
     if find_matches(&graph, 0..graph.atom_count()).is_empty() {
         return smiles;
     }
-    graph.perceive(&smiles);
+    if graph.perceive(&smiles).is_err() {
+        // No Kekulé structure to match the rules against.
+        return smiles;
+    }
     let sites = find_matches(&graph, 0..graph.atom_count());
     if sites.is_empty() {
         return smiles;
@@ -58,7 +61,7 @@ pub(crate) fn canonical(smiles: Smiles) -> Smiles {
     };
     let regions = search.regions(&sites);
     search.resolve(regions);
-    match search.rewrite() {
+    match search.rewrite(false) {
         Some(rewrite) => rewrite.apply(&smiles),
         None => smiles,
     }
@@ -109,6 +112,8 @@ struct State {
     hydrogens: Vec<u8>,
     /// Orders of the bonds between the region's atoms.
     orders: Vec<Order>,
+    /// Aromatic flags of the atoms, then the bonds, of the region's ring systems.
+    aromatic: Vec<bool>,
 }
 
 /// Atoms that move hydrogens together.
@@ -120,6 +125,12 @@ struct Region {
     /// `reach[d]`: the atoms within `d` bonds of the region. A match that
     /// touches the region and spans `n` atoms starts in `reach[n - 1]`.
     reach: Vec<Vec<usize>>,
+    /// Rings of the ring systems (rings joined by shared bonds) the region's atoms are in,
+    /// as indices into `Graph::rings`. A shift can change the aromaticity of these rings only.
+    rings: Vec<usize>,
+    /// Sorted atoms and bonds of those rings.
+    ring_atoms: Vec<usize>,
+    ring_bonds: Vec<usize>,
 }
 
 impl Region {
@@ -153,16 +164,63 @@ impl Region {
             frontier = next;
             reach.push(within.clone());
         }
+        let rings = ring_systems(graph, &atoms);
+        let mut ring_atoms: Vec<usize> = rings
+            .iter()
+            .flat_map(|&ring| graph.rings[ring].atoms.iter().copied())
+            .collect();
+        ring_atoms.sort_unstable();
+        ring_atoms.dedup();
+        let mut ring_bonds: Vec<usize> = rings
+            .iter()
+            .flat_map(|&ring| graph.rings[ring].bonds.iter().copied())
+            .collect();
+        ring_bonds.sort_unstable();
+        ring_bonds.dedup();
         Self {
             atoms,
             bonds,
             reach,
+            rings,
+            ring_atoms,
+            ring_bonds,
         }
     }
 
     fn contains(&self, atom: usize) -> bool {
         self.atoms.binary_search(&atom).is_ok()
     }
+}
+
+/// Rings of the ring systems that contain one of the sorted `atoms`: the rings
+/// through those atoms and every ring fused to one of them, through shared bonds.
+fn ring_systems(graph: &Graph, atoms: &[usize]) -> Vec<usize> {
+    let mut taken: Vec<bool> = graph
+        .rings
+        .iter()
+        .map(|ring| ring.atoms.iter().any(|a| atoms.binary_search(a).is_ok()))
+        .collect();
+    loop {
+        let mut grew = false;
+        for ring in 0..taken.len() {
+            if !taken[ring]
+                && (0..taken.len()).any(|other| {
+                    taken[other]
+                        && graph.rings[ring]
+                            .bonds
+                            .iter()
+                            .any(|bond| graph.rings[other].bonds.binary_search(bond).is_ok())
+                })
+            {
+                taken[ring] = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    (0..taken.len()).filter(|&ring| taken[ring]).collect()
 }
 
 /// What enumerating one region found.
@@ -270,9 +328,11 @@ impl Search<'_> {
         let mut seen: HashSet<State> = HashSet::from([input.clone()]);
         let mut transforms = 0;
         let mut next = 0;
+        let mut capped = false;
         'search: while next < states.len() {
             let current = states[next].clone();
             self.load(region, &current);
+            let aromatic = self.has_aromatic_ring(region);
             next += 1;
             for site in find_matches(
                 &self.graph,
@@ -295,9 +355,11 @@ impl Search<'_> {
                 transforms += 1;
                 for mapping in inside {
                     if transforms >= MAX_TRANSFORMS || states.len() >= MAX_TAUTOMERS {
+                        capped = true;
                         break 'search;
                     }
                     self.apply(rule, &mapping);
+                    self.reperceive(region, aromatic);
                     let product = self.capture(region);
                     self.load(region, &current);
                     if seen.insert(product.clone()) {
@@ -306,8 +368,61 @@ impl Search<'_> {
                 }
             }
         }
+        if capped {
+            let climbed = self.climb(region, &states);
+            if seen.insert(climbed.clone()) {
+                states.push(climbed);
+            }
+        }
         self.load(region, &input);
         Enumeration::Tautomers(states)
+    }
+
+    /// Where a capped enumeration stops, the best state found so far depends on
+    /// the input form. Continue from it by single shifts that raise the score
+    /// until none does, so that every form of a molecule ends in the same
+    /// tautomer; the work is bounded by the number of shifts, not by `2^k`.
+    fn climb(&mut self, region: &Region, states: &[State]) -> State {
+        let mut best = (i32::MIN, 0);
+        for (index, state) in states.iter().enumerate() {
+            self.load(region, state);
+            let score = score::score(&self.graph, region);
+            if score > best.0 {
+                best = (score, index);
+            }
+        }
+        let (mut score, index) = best;
+        let mut current = states[index].clone();
+        loop {
+            self.load(region, &current);
+            let aromatic = self.has_aromatic_ring(region);
+            let mut improved: Option<(i32, State)> = None;
+            for site in find_matches(
+                &self.graph,
+                region.reach[rules::longest_pattern() - 1].iter().copied(),
+            ) {
+                for mapping in site
+                    .matches
+                    .iter()
+                    .filter(|mapping| mapping.iter().all(|&atom| region.contains(atom)))
+                {
+                    self.apply(site.rule, mapping);
+                    self.reperceive(region, aromatic);
+                    let product_score = score::score(&self.graph, region);
+                    if product_score > improved.as_ref().map_or(score, |&(best, _)| best) {
+                        improved = Some((product_score, self.capture(region)));
+                    }
+                    self.load(region, &current);
+                }
+            }
+            match improved {
+                Some((better, state)) => {
+                    score = better;
+                    current = state;
+                }
+                None => return current,
+            }
+        }
     }
 
     /// Moves the hydrogen from the first to the last atom of `mapping` and
@@ -324,8 +439,64 @@ impl Search<'_> {
         }
     }
 
+    /// Whether any atom of the region's ring systems is aromatic.
+    fn has_aromatic_ring(&self, region: &Region) -> bool {
+        region
+            .ring_atoms
+            .iter()
+            .any(|&atom| self.graph.atoms[atom].aromatic)
+    }
+
+    /// Sets the aromatic flags of the region's ring systems to what RDKit's
+    /// model perceives after a shift; `was_aromatic` when they held an aromatic
+    /// ring before it. Rings that have a saturated carbon never are aromatic, so
+    /// most shifts, which do not touch rings, skip the perception.
+    fn reperceive(&mut self, region: &Region, was_aromatic: bool) {
+        if !(was_aromatic || self.may_be_aromatic(region)) {
+            return;
+        }
+        // The ring systems and their neighbours are enough to perceive them.
+        let mut kept: Vec<usize> = region
+            .ring_atoms
+            .iter()
+            .flat_map(|&atom| {
+                std::iter::once(atom).chain(self.graph.neighbours(atom).iter().map(|&(a, _)| a))
+            })
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+        let assignment = self
+            .tautomer_smiles(Some(&kept), true)
+            .aromaticity_assignment_for(AromaticityPolicy::RdkitDefault);
+        self.graph
+            .set_aromaticity(&region.ring_atoms, &region.ring_bonds, &kept, &assignment);
+    }
+
+    /// Whether a ring through the region could be aromatic: rings with a
+    /// saturated carbon never are.
+    fn may_be_aromatic(&self, region: &Region) -> bool {
+        region.rings.iter().any(|&ring| {
+            !self.graph.rings[ring].atoms.iter().any(|&atom| {
+                self.graph.atoms[atom].element == Some(Element::C)
+                    && self.graph.atoms[atom].charge == 0
+                    && self.graph.only_single_bonds(atom)
+            })
+        })
+    }
+
     fn capture(&self, region: &Region) -> State {
         State {
+            aromatic: region
+                .ring_atoms
+                .iter()
+                .map(|&atom| self.graph.atoms[atom].aromatic)
+                .chain(
+                    region
+                        .ring_bonds
+                        .iter()
+                        .map(|&bond| self.graph.bonds[bond].aromatic),
+                )
+                .collect(),
             hydrogens: region
                 .atoms
                 .iter()
@@ -346,6 +517,13 @@ impl Search<'_> {
         for (&bond, &order) in region.bonds.iter().zip(&state.orders) {
             self.graph.bonds[bond].order = order;
         }
+        let (atoms, bonds) = state.aromatic.split_at(region.ring_atoms.len());
+        for (&atom, &aromatic) in region.ring_atoms.iter().zip(atoms) {
+            self.graph.atoms[atom].aromatic = aromatic;
+        }
+        for (&bond, &aromatic) in region.ring_bonds.iter().zip(bonds) {
+            self.graph.bonds[bond].aromatic = aromatic;
+        }
     }
 
     /// Loads the best of `states` into `self.graph`: highest score, then
@@ -356,10 +534,9 @@ impl Search<'_> {
         }
         let scores: Vec<i32> = states
             .iter()
-            .enumerate()
-            .map(|(index, state)| {
+            .map(|state| {
                 self.load(region, state);
-                self.score(region, index != 0)
+                score::score(&self.graph, region)
             })
             .collect();
         let best = scores
@@ -403,38 +580,14 @@ impl Search<'_> {
             .collect()
     }
 
-    /// Score of the current tautomer; `changed` when the region differs from the input.
-    fn score(&mut self, region: &Region, changed: bool) -> i32 {
-        if !(changed && self.may_change_aromaticity(region)) {
-            return score::score(&self.graph, region);
-        }
-        let saved = self.graph.aromaticity();
-        let assignment = self
-            .tautomer_smiles(None)
-            .aromaticity_assignment_for(AromaticityPolicy::RdkitDefault);
-        self.graph.mark_aromatic(&assignment);
-        let total = score::score(&self.graph, region);
-        self.graph.restore_aromaticity(saved);
-        total
-    }
-
-    /// Whether a ring through the region could be aromatic: rings with a
-    /// saturated carbon never are, and most amide shifts happen outside rings.
-    fn may_change_aromaticity(&self, region: &Region) -> bool {
-        self.graph.rings.iter().any(|ring| {
-            ring.atoms.iter().any(|&atom| region.contains(atom))
-                && !ring.atoms.iter().any(|&atom| {
-                    self.graph.atoms[atom].element == Some(Element::C)
-                        && self.graph.atoms[atom].charge == 0
-                        && self.graph.only_single_bonds(atom)
-                })
-        })
-    }
-
-    /// The edits that turn the input into the current tautomer; `None` when it is the input.
-    fn rewrite(&self) -> Option<Rewrite> {
+    /// The edits that turn the input into the current tautomer; `None` when it
+    /// is the input. A shift through an aromatic bond, or `kekule`, writes the
+    /// molecule's aromatic systems as Kekulé structures, whose bonds the shift
+    /// has changed.
+    fn rewrite(&self, kekule: bool) -> Option<Rewrite> {
         let mut rewrite = Rewrite::new(self.graph.atom_count());
         let mut changed = false;
+        let mut kekule = kekule;
         for (atom, (now, was)) in self
             .graph
             .atoms
@@ -449,6 +602,12 @@ impl Search<'_> {
                 changed = true;
             }
         }
+        let written_aromatic = |bond: usize| {
+            let (a, b) = self.graph.ends(bond);
+            self.original.bonds[bond].aromatic
+                || self.base.nodes()[a].aromatic()
+                || self.base.nodes()[b].aromatic()
+        };
         for (bond, (now, was)) in self
             .graph
             .bonds
@@ -461,15 +620,24 @@ impl Search<'_> {
                     .bond_orders
                     .insert(self.graph.ends(bond), now.order.bond());
                 changed = true;
+                kekule |= now.aromatic || written_aromatic(bond);
             }
         }
-        changed.then_some(rewrite)
+        if kekule {
+            rewrite.dearomatise = true;
+            for bond in (0..self.graph.bonds.len()).filter(|&bond| written_aromatic(bond)) {
+                rewrite
+                    .bond_orders
+                    .insert(self.graph.ends(bond), self.graph.bonds[bond].order.bond());
+            }
+        }
+        (changed || kekule).then_some(rewrite)
     }
 
-    /// The current tautomer, or with `keep` only the atoms of the region and
-    /// the ones within `keep` bonds of it.
-    fn tautomer_smiles(&self, keep: Option<&[usize]>) -> Smiles {
-        let rewrite = match (self.rewrite(), keep) {
+    /// The current tautomer, or with `keep` only the given atoms. `kekule` writes
+    /// aromatic systems as Kekulé structures.
+    fn tautomer_smiles(&self, keep: Option<&[usize]>, kekule: bool) -> Smiles {
+        let rewrite = match (self.rewrite(kekule), keep) {
             (None, None) => return self.base.clone(),
             (rewrite, _) => rewrite.unwrap_or_else(|| Rewrite::new(self.graph.atom_count())),
         };
@@ -489,14 +657,14 @@ impl Search<'_> {
 
     /// Canonical text of the region and its surroundings in the current tautomer.
     fn neighbourhood_text(&self, region: &Region) -> String {
-        self.tautomer_smiles(Some(&region.reach[TIE_BREAK_RADIUS]))
+        self.tautomer_smiles(Some(&region.reach[TIE_BREAK_RADIUS]), false)
             .canonicalize()
             .render()
     }
 
     /// Canonical text of the whole current tautomer.
     fn canonical_text(&self) -> String {
-        self.tautomer_smiles(None).canonicalize().render()
+        self.tautomer_smiles(None, false).canonicalize().render()
     }
 }
 
@@ -508,7 +676,7 @@ mod tests {
     fn tautomers(smiles: &str) -> usize {
         let smiles: Smiles = smiles.parse().unwrap();
         let mut graph = Graph::new(&smiles);
-        graph.perceive(&smiles);
+        graph.perceive(&smiles).unwrap();
         let sites = find_matches(&graph, 0..graph.atom_count());
         let mut search = Search {
             base: &smiles,

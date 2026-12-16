@@ -25,12 +25,14 @@ pub(super) enum Test {
     Aromatic,
     /// `R`: in at least one ring.
     Ring,
-    /// `z{min-max}`: the number of neighbours that are neither carbon nor hydrogen.
-    HeteroNeighbours(u8, u8),
+    /// `rn`: the smallest SSSR ring through the atom has `n` atoms.
+    RingSize(u8),
     /// `R{min-max}`: the number of rings of the symmetrised SSSR through the atom.
     RingCount(u8, u8),
-    /// `$(*-a)`: has an aromatic neighbour across a single, non-aromatic bond.
-    AromaticSubstituent,
+    /// `z{min-max}`: the number of heteroatom neighbours (not carbon, not hydrogen).
+    Heteroatoms(u8, u8),
+    /// `$(...)`: the atom has a distinct neighbour for each `(bond, atom)` entry.
+    Neighbours(&'static [(BondTest, &'static Self)]),
     Not(&'static Self),
     /// `&` / `;`.
     And(&'static [Self]),
@@ -39,8 +41,23 @@ pub(super) enum Test {
 }
 
 impl Test {
+    /// Whether the test reads what [`Graph::perceive`] sets.
+    fn perceived(&self) -> bool {
+        match self {
+            Self::Aromatic | Self::Ring | Self::RingSize(_) | Self::RingCount(..) => true,
+            Self::Neighbours(wanted) => wanted.iter().any(|(_, test)| test.perceived()),
+            Self::Not(test) => test.perceived(),
+            Self::And(tests) | Self::Or(tests) => tests.iter().any(Self::perceived),
+            _ => false,
+        }
+    }
+
     fn holds(&self, graph: &Graph, atom: usize) -> bool {
         let data = &graph.atoms[atom];
+        // In a coarse graph a test on perceived properties cannot rule an atom out.
+        if graph.coarse && self.perceived() && !matches!(self, Self::And(_) | Self::Or(_)) {
+            return true;
+        }
         match self {
             Self::Element(element) => data.element == Some(*element),
             Self::Charge(charge) => data.charge == *charge,
@@ -50,14 +67,7 @@ impl Test {
             }
             Self::Aromatic => data.aromatic,
             Self::Ring => data.in_ring,
-            Self::HeteroNeighbours(min, max) => {
-                let count = graph
-                    .neighbours(atom)
-                    .iter()
-                    .filter(|&&(other, _)| graph.atoms[other].element != Some(Element::C))
-                    .count();
-                (usize::from(*min)..=usize::from(*max)).contains(&count)
-            }
+            Self::RingSize(size) => data.ring_size == *size,
             Self::RingCount(min, max) => {
                 let count = graph
                     .rings
@@ -66,10 +76,17 @@ impl Test {
                     .count();
                 (usize::from(*min)..=usize::from(*max)).contains(&count)
             }
-            Self::AromaticSubstituent => graph.neighbours(atom).iter().any(|&(other, bond)| {
-                let bond = &graph.bonds[bond];
-                graph.atoms[other].aromatic && bond.order == Order::Single && !bond.aromatic
-            }),
+            Self::Heteroatoms(min, max) => {
+                let count = graph
+                    .neighbours(atom)
+                    .iter()
+                    .filter(|&&(other, _)| {
+                        !matches!(graph.atoms[other].element, Some(Element::C | Element::H))
+                    })
+                    .count();
+                (usize::from(*min)..=usize::from(*max)).contains(&count)
+            }
+            Self::Neighbours(wanted) => has_neighbours(graph, atom, wanted, &mut Vec::new()),
             Self::Not(test) => !test.holds(graph, atom),
             Self::And(tests) => tests.iter().all(|test| test.holds(graph, atom)),
             Self::Or(tests) => tests.iter().any(|test| test.holds(graph, atom)),
@@ -77,12 +94,34 @@ impl Test {
     }
 }
 
+/// Whether `atom` has a distinct neighbour for each wanted `(bond, atom)` test.
+fn has_neighbours(
+    graph: &Graph,
+    atom: usize,
+    wanted: &[(BondTest, &Test)],
+    used: &mut Vec<usize>,
+) -> bool {
+    let Some(((bond_test, atom_test), rest)) = wanted.split_first() else {
+        return true;
+    };
+    graph.neighbours(atom).iter().any(|&(other, bond)| {
+        if used.contains(&other)
+            || !bond_test.holds(&graph.bonds[bond])
+            || !atom_test.holds(graph, other)
+        {
+            return false;
+        }
+        used.push(other);
+        let found = has_neighbours(graph, atom, rest, used);
+        used.pop();
+        found
+    })
+}
+
 /// A bond primitive. Explicit `-` and `=` do not match aromatic bonds, as in
 /// SMARTS on a molecule that keeps its aromatic bonds.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum BondTest {
-    /// `-`
-    Single,
     /// `=`
     Double,
     /// No bond symbol: single or aromatic.
@@ -91,6 +130,15 @@ pub(super) enum BondTest {
     DoubleOrAromatic,
     /// `=!@`
     DoubleAcyclic,
+    /// `-` on the Kekulé structure RDKit matches its transforms against: the
+    /// order alone decides, aromatic or not.
+    SingleKekule,
+    /// `=` on the Kekulé structure.
+    DoubleKekule,
+    /// No bond symbol on the Kekulé structure: single or aromatic.
+    SingleKekuleOrAromatic,
+    /// `=,:` on the Kekulé structure.
+    DoubleKekuleOrAromatic,
 }
 
 impl BondTest {
@@ -98,11 +146,18 @@ impl BondTest {
         let single = matches!(bond.order, Order::Single) && !bond.aromatic;
         let double = matches!(bond.order, Order::Double) && !bond.aromatic;
         match self {
-            Self::Single => single,
             Self::Double => double,
             Self::SingleOrAromatic => single || bond.aromatic,
             Self::DoubleOrAromatic => double || bond.aromatic,
             Self::DoubleAcyclic => double && !bond.in_ring,
+            Self::SingleKekule => matches!(bond.order, Order::Single) || bond.loose,
+            Self::DoubleKekule => matches!(bond.order, Order::Double) || bond.loose,
+            Self::SingleKekuleOrAromatic => {
+                matches!(bond.order, Order::Single) || bond.aromatic || bond.loose
+            }
+            Self::DoubleKekuleOrAromatic => {
+                matches!(bond.order, Order::Double) || bond.aromatic || bond.loose
+            }
         }
     }
 }

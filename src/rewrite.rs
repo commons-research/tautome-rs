@@ -25,6 +25,9 @@ pub(crate) struct Rewrite {
     pub(crate) hydrogen_delta: Vec<i8>,
     /// Bond orders that replace the parsed ones, keyed by `(lower, higher)` atom id.
     pub(crate) bond_orders: HashMap<(usize, usize), Bond>,
+    /// Write aromatic atoms as non-aromatic ones; `bond_orders` must then give
+    /// the order of every aromatic bond (a Kekulé structure).
+    pub(crate) dearomatise: bool,
 }
 
 impl Rewrite {
@@ -33,6 +36,7 @@ impl Rewrite {
             removed: vec![false; atom_count],
             hydrogen_delta: vec![0; atom_count],
             bond_orders: HashMap::new(),
+            dearomatise: false,
         }
     }
 
@@ -68,7 +72,13 @@ impl Rewrite {
                 None if index > 0 => out.push('.'),
                 None => {}
             }
-            write_atom(&mut out, smiles, atom, self.hydrogen_delta[atom]);
+            write_atom(
+                &mut out,
+                smiles,
+                atom,
+                self.hydrogen_delta[atom],
+                self.dearomatise,
+            );
 
             for edge in smiles.edges_for_node(atom) {
                 let other = other_end(edge, atom);
@@ -121,12 +131,18 @@ pub(crate) fn other_end(edge: BondEdge, atom: usize) -> usize {
 /// RDKit's `RemoveHs`: organic-subset atoms stay unbracketed so the shifted
 /// hydrogens become implicit, except aromatic heteroatoms, whose hydrogens must
 /// be explicit (`[nH]`). Bracket atoms add `delta` to their count; chirality is
-/// dropped because neighbour order changes.
-fn write_atom(out: &mut String, smiles: &Smiles, atom_id: usize, delta: i8) {
+/// dropped because neighbour order changes. `dearomatise` writes aromatic atoms
+/// as non-aromatic ones.
+fn write_atom(out: &mut String, smiles: &Smiles, atom_id: usize, delta: i8, dearomatise: bool) {
     let atom = &smiles.nodes()[atom_id];
-    let aromatic_heteroatom = atom.aromatic() && atom.element() != Some(Element::C);
+    let aromatic = atom.aromatic() && !dearomatise;
+    let aromatic_heteroatom = aromatic && atom.element() != Some(Element::C);
     if atom.is_organic_subset_atom() && (delta == 0 || !aromatic_heteroatom) {
-        write!(out, "{atom}").unwrap();
+        if aromatic == atom.aromatic() {
+            write!(out, "{atom}").unwrap();
+        } else {
+            write!(out, "{}", Atom::new_organic_subset(atom.symbol(), false)).unwrap();
+        }
         return;
     }
     let hydrogens = if atom.is_bracket_atom() {
@@ -138,7 +154,7 @@ fn write_atom(out: &mut String, smiles: &Smiles, atom_id: usize, delta: i8) {
         .expect("an edit never leaves an atom with negative hydrogens");
     let mut builder = Atom::builder()
         .with_symbol(atom.symbol())
-        .with_aromatic(atom.aromatic())
+        .with_aromatic(aromatic)
         .with_hydrogens(hydrogens)
         .with_charge(atom.charge())
         .with_class(atom.class());
