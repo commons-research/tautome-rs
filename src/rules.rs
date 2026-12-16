@@ -97,10 +97,7 @@ pub(super) const RULES: &[Rule] = &[
 
 // ---- Ticket #23: 1,5 and longer shifts, furanone ----------------------------
 
-use BondTest::{
-    DoubleKekule as D, DoubleKekuleOrAromatic as DA, SingleKekule as S,
-    SingleKekuleOrAromatic as SA,
-};
+use BondTest::{DoubleKekule as D, SingleKekule as S};
 
 const NOT_AROMATIC: Test = Test::Not(&Test::Aromatic);
 const NOT_H0: Test = Test::Not(&Test::Hydrogens(0));
@@ -151,7 +148,7 @@ const KETO_ENOL_15_FORWARD: Pattern = Pattern {
         Test::And(&[C_ALI, Test::Heteroatoms(1, 1), H0]),
         Test::And(&[CHALCOGEN_ALI, Test::Connections(1)]),
     ],
-    bonds: &[(0, 1, S), (1, 2, D), (2, 3, SA), (3, 4, D)],
+    bonds: &[(0, 1, S), (1, 2, D), (2, 3, S), (3, 4, D)],
 };
 
 /// `[O,S,Se,Te;X2!H0]-[Cz1H0]=[C]-[C]=[Cz0,N]`: row 3, `1,5 (thio)keto/enol r`.
@@ -335,27 +332,31 @@ const FURANONE_FORWARD: Pattern = Pattern {
         Test::And(&[
             C_R5,
             Test::Connections(3),
-            Test::Neighbours(&[(SA, &C_R5), (DA, &Test::And(&[C_R5, Test::Connections(3)]))]),
+            Test::Neighbours(&[
+                (BondTest::SingleOrAromatic, &C_R5),
+                (
+                    BondTest::DoubleOrAromatic,
+                    &Test::And(&[C_R5, Test::Connections(3)]),
+                ),
+            ]),
         ]),
     ],
-    bonds: &[(0, 1, S), (1, 2, DA)],
+    bonds: &[(0, 1, S), (1, 2, D)],
 };
 
 /// `[#6r5!H0;$([#6]([#6r5])[#6r5])][#6z2r5]=[O,S,N]`: row 20, `furanone r`.
 const FURANONE_REVERSE: Pattern = Pattern {
     atoms: &[
-        Test::And(&[C_R5, NOT_H0, Test::Neighbours(&[(SA, &C_R5), (SA, &C_R5)])]),
+        Test::And(&[
+            C_R5,
+            NOT_H0,
+            Test::Neighbours(&[
+                (BondTest::SingleOrAromatic, &C_R5),
+                (BondTest::SingleOrAromatic, &C_R5),
+            ]),
+        ]),
         Test::And(&[C_R5, Test::Heteroatoms(2, 2)]),
         Test::Or(&[O_ALI, S_ALI, N_ALI]),
     ],
-    bonds: &[(0, 1, SA), (1, 2, D)],
+    bonds: &[(0, 1, S), (1, 2, D)],
 };
-
-/// Most atoms of any rule's pattern.
-pub(super) fn longest_pattern() -> usize {
-    RULES
-        .iter()
-        .map(|rule| rule.pattern.atoms.len())
-        .max()
-        .unwrap_or(0)
-}

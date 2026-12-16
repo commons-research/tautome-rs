@@ -5,7 +5,7 @@ mod lotus_groups;
 use biosynfoni_rs::{
     Molecule, OverlapAllowance, SubstructureSet, TautomerNormalisation, fingerprint,
 };
-use lotus_groups::GROUPS;
+use lotus_groups::{GROUPS, Member};
 
 const ON: TautomerNormalisation = TautomerNormalisation::Canonical;
 const OFF: TautomerNormalisation = TautomerNormalisation::Off;
@@ -294,26 +294,33 @@ fn named_lotus_groups_give_the_reference_fingerprints_off_and_one_fingerprint_on
 
 // ---- Ticket #23: 1,5 and longer shifts, heteroaromatic NH migration ----------
 
-/// (form A, form B, RDKit's canonical tautomer of both), through the 1,5 to 1,9
-/// heteroatom shifts and aromatic ring systems.
+/// (form A, form B, RDKit's canonical tautomer of both): shifts through aromatic ring
+/// systems and over five atoms and more, with RDKit 2026.09.3 `Canonicalize` as reference.
 const AROMATIC_PAIRS: &[(&str, &str, &str)] = &[
-    // 4-pyridone / 4-hydroxypyridine
+    // 4-pyridone / 4-hydroxypyridine, in plain and Kekulé form
     ("O=c1cc[nH]cc1", "Oc1ccncc1", "O=c1cc[nH]cc1"),
     ("O=C1C=CNC=C1", "OC1=CC=NC=C1", "O=c1cc[nH]cc1"),
+    (
+        "CC1=CC(=O)C=C(C)N1",
+        "Cc1cc(O)cc(C)n1",
+        "Cc1cc(=O)cc(C)[nH]1",
+    ),
     // 4-quinolone / 4-hydroxyquinoline
     (
         "Cc1cc(O)c2c(n1)cccc2",
         "Cc1cc(=O)c2ccccc2[nH]1",
         "Cc1cc(=O)c2ccccc2[nH]1",
     ),
-    // enol-imine / keto-enamine (1,5 shift through a benzene ring)
+    // a hydroxypyridone: the 2-pyridone lactam wins over both hydroxypyridines
+    ("O=C1C=C(O)C=CN1", "Oc1ccnc(O)c1", "O=c1cc(O)cc[nH]1"),
+    // enol-imine / keto-enamine, a 1,5 shift through a benzene ring
     ("Oc1ccccc1C=NC", "O=C1C=CC=CC1=CNC", "CN=Cc1ccccc1O"),
     (
         "Oc1ccc2ccccc2c1C=NC",
         "O=C1C=Cc2ccccc2C1=CNC",
         "CN=Cc1c(O)ccc2ccccc12",
     ),
-    // phenol / cyclohexadienone (1,5 keto/enol)
+    // phenol / cyclohexadienone, a 1,5 keto/enol shift
     ("Oc1ccccc1", "O=C1C=CCC=C1", "Oc1ccccc1"),
     // 1,7 and 1,9 shifts through a conjugated chain
     (
@@ -321,19 +328,48 @@ const AROMATIC_PAIRS: &[(&str, &str, &str)] = &[
         "O=C1C=CC(=CC=CO)C=C1",
         "O=CC=Cc1ccc(O)cc1",
     ),
-    // pyridone next to a hydroxyl
-    ("O=C1C=C(O)C=CN1", "Oc1ccnc(O)c1", "O=c1cc(O)cc[nH]1"),
-    // hydroxypurine
+    // a benzophenone: the ortho hydroxyl stays, the quinoid enol does not
+    (
+        "Nc1ccc(cc1)C(=O)c1ccccc1O",
+        "OC1=CC=CC=C1C(=O)C2=CC=C(N)C=C2",
+        "Nc1ccc(C(=O)c2ccccc2O)cc1",
+    ),
+    // coumarin
+    (
+        "Oc1ccc2c(c1)oc(=O)cc2",
+        "O=C1C=Cc2ccc(O)cc2O1",
+        "O=c1ccc2ccc(O)cc2o1",
+    ),
+    // hypoxanthine and its lactim, 7H and 9H purines, benzimidazole NH
     (
         "O=c1[nH]cnc2[nH]cnc12",
         "Oc1ncnc2[nH]cnc12",
         "O=c1[nH]cnc2[nH]cnc12",
     ),
-    // furanone: tetronic acid and its 2-enol (RDKit rows 19 and 20)
+    ("c1ncc2[nH]cnc2n1", "c1ncc2nc[nH]c2n1", "c1ncc2[nH]cnc2n1"),
+    (
+        "Cn1cnc2[nH]cnc2c1=O",
+        "Cn1cnc2nc[nH]c2c1=O",
+        "Cn1cnc2[nH]cnc2c1=O",
+    ),
+    (
+        "Cc1nc2ccccc2[nH]1",
+        "Cc1[nH]c2ccccc2n1",
+        "Cc1nc2ccccc2[nH]1",
+    ),
+    ("c1ccc2[nH]cnc2c1", "c1ccc2nc[nH]c2c1", "c1ccc2[nH]cnc2c1"),
+    ("c1c[nH]nc1", "c1cn[nH]c1", "c1cn[nH]c1"),
+    // furanone: RDKit rows 19 and 20
     (
         "CC1(C)OC(=O)CC1=O",
         "CC1(C)OC(O)=CC1=O",
         "CC1(C)OC(=O)CC1=O",
+    ),
+    // a naphthotriol and its quinone-enol
+    (
+        "Oc1c(C)c(O)c2ccccc2c1O",
+        "Cc1c(O)c(O)c2ccccc2c1O",
+        "Cc1c(O)c(O)c2ccccc2c1O",
     ),
 ];
 
@@ -343,5 +379,360 @@ fn aromatic_and_longer_shift_forms_share_the_fingerprint_of_rdkits_canonical_tau
         let want = fp(canonical, OFF);
         assert_eq!(fp(a, ON), want, "{a}");
         assert_eq!(fp(b, ON), want, "{b}");
+    }
+}
+
+#[test]
+fn a_shift_changes_the_keys_that_read_the_tautomer() {
+    // 4-pyridone is the canonical tautomer: the hydroxypyridine loses its hydroxyl.
+    assert_eq!(key_count("Oc1ccncc1", OFF, "o_hydroxyl_1"), 1);
+    assert_eq!(key_count("Oc1ccncc1", ON, "o_hydroxyl_1"), 0);
+    // The keto-enamine of a Schiff base is a phenol-imine: its carbonyl turns into the hydroxyl.
+    assert_eq!(key_count("O=C1C=CC=CC1=CNC", OFF, "o_hydroxyl_1"), 0);
+    assert_eq!(key_count("O=C1C=CC=CC1=CNC", ON, "o_hydroxyl_1"), 1);
+    // A phenol is aromatic after the shift: aromatic SMARTS see it.
+    assert_eq!(matches("O=C1C=CCC=C1", OFF, "c1ccccc1"), 0);
+    assert_eq!(matches("O=C1C=CCC=C1", ON, "c1ccccc1"), 1);
+    assert_eq!(matches("O=C1C=CCC=C1", ON, "[OX2H]c"), 1);
+    // The ring of the 4-pyridone is perceived aromatic, with its NH.
+    assert_eq!(matches("Oc1ccncc1", ON, "[nH]1cc[c;$(c=O)]cc1"), 1);
+}
+
+#[test]
+fn the_kekule_structure_of_the_input_does_not_change_the_result() {
+    // One molecule, written with different atom orders and Kekulé structures.
+    let forms = [
+        "Oc1ccccc1C=NC",
+        "CN=Cc1ccccc1O",
+        "c1ccc(O)c(C=NC)c1",
+        "C1=CC=C(O)C(C=NC)=C1",
+        "C1=CC(=CNC)C(=O)C=C1",
+        "N(C)=Cc1ccccc1O",
+        "O=C1C=CC=CC1=CNC",
+        "CNC=C1C(=O)C=CC=C1",
+    ];
+    let want = fp("CN=Cc1ccccc1O", OFF);
+    for form in forms {
+        assert_eq!(fp(form, ON), want, "{form}");
+    }
+    // The same for a fused ring system, which has several Kekulé structures.
+    let forms = [
+        "Cc1cc(O)c2ccccc2n1",
+        "Cc1nc2ccccc2c(O)c1",
+        "CC1=NC2=CC=CC=C2C(O)=C1",
+        "CC1=CC(=O)C2=CC=CC=C2N1",
+        "O=c1cc(C)[nH]c2ccccc12",
+    ];
+    let want = fp("Cc1cc(=O)c2ccccc2[nH]1", OFF);
+    for form in forms {
+        assert_eq!(fp(form, ON), want, "{form}");
+    }
+}
+
+#[test]
+fn tied_azole_nh_tautomers_resolve_to_one_form_whatever_the_input() {
+    // The NH of an azole can sit on either nitrogen at equal score; RDKit breaks the tie by its
+    // own canonical SMILES, which is not reproduced, so only the agreement of the inputs is pinned.
+    let pairs = [
+        ("Cc1c[nH]cn1", "Cc1cnc[nH]1", "[nH]c[CH3]"),
+        ("Cc1cc[nH]n1", "Cc1ccn[nH]1", "[nH]c[CH3]"),
+        ("Nc1ccnc(O)n1", "Nc1cc[nH]c(=O)n1", "[nH]c[NH2]"),
+    ];
+    for (a, b, probe) in pairs {
+        assert_eq!(matches(a, ON, probe), matches(b, ON, probe), "{a} {b}");
+        assert_eq!(fp(a, ON), fp(b, ON), "{a} {b}");
+    }
+}
+
+#[test]
+fn molecules_without_a_mobile_hydrogen_site_in_an_aromatic_system_are_unchanged() {
+    let molecules = [
+        "O=C1C=CC(=O)C=C1",
+        "c1ccc2ncccc2c1",
+        "Cn1c(=O)c2c(ncn2C)n(C)c1=O",
+        "COc1ccccc1C=NC",
+        "COC(=O)C=CC(C)=O",
+        "Cc1ccc(O)cc1",
+        "c1ccc2c(c1)[nH]c1ccccc12",
+        "CC(C)=CCOc1cc(C)ccc1C=O",
+    ];
+    for smiles in molecules {
+        assert_eq!(fp(smiles, ON), fp(smiles, OFF), "{smiles}");
+    }
+}
+
+/// LOTUS 2D-connectivity groups (260413 frozen metadata) whose members differ only in a
+/// tautomer shift through an aromatic ring or over more than three atoms. `reference` is the
+/// Fingerprint of biosynfoni-rs 0.3.1 (normalisation off); `canonical` is the Fingerprint of
+/// RDKit's canonical tautomer of every member, which coincide.
+struct AromaticGroup {
+    name: &'static str,
+    key: &'static str,
+    members: &'static [Member],
+    canonical: &'static [(usize, usize)],
+}
+const AROMATIC_GROUPS: &[AromaticGroup] = &[
+    AromaticGroup {
+        name: "HAYMZCLIRZJDNO",
+        key: "o_hydroxyl_1",
+        members: &[
+            Member {
+                inchikey: "HAYMZCLIRZJDNO-RMKNXTFCSA-N",
+                smiles: r#"C/N=c1/ncn(C)c2c1nc(O)n2C"#,
+                reference: &[(19, 2), (20, 3), (30, 1)],
+            },
+            Member {
+                inchikey: "HAYMZCLIRZJDNO-UHFFFAOYSA-N",
+                smiles: r#"CN=C1C2=C(N(C=N1)C)N(C(=O)N2)C"#,
+                reference: &[(19, 2), (20, 3)],
+            },
+        ],
+        canonical: &[(19, 2), (20, 3)],
+    },
+    AromaticGroup {
+        name: "YHIPILPTUVMWQT",
+        key: "o_hydroxyl_1",
+        members: &[
+            Member {
+                inchikey: "YHIPILPTUVMWQT-UHFFFAOYSA-N",
+                smiles: r#"C1=CC=C(C=C1)CC2=C3N=C(C(=O)N3C=C(N2)C4=CC=C(C=C4)O)CC5=CC=C(C=C5)O"#,
+                reference: &[
+                    (10, 3),
+                    (13, 1),
+                    (14, 1),
+                    (15, 3),
+                    (16, 9),
+                    (17, 5),
+                    (19, 26),
+                    (30, 2),
+                    (34, 3),
+                ],
+            },
+            Member {
+                inchikey: "YHIPILPTUVMWQT-UHFFFAOYSA-N",
+                smiles: r#"OC=1C=CC(=CC1)C=2N=C(C3=NC(=C(O)N3C2)CC4=CC=C(O)C=C4)CC=5C=CC=CC5"#,
+                reference: &[
+                    (10, 3),
+                    (13, 1),
+                    (14, 1),
+                    (15, 3),
+                    (16, 9),
+                    (17, 5),
+                    (19, 26),
+                    (30, 3),
+                    (34, 3),
+                ],
+            },
+        ],
+        canonical: &[
+            (10, 3),
+            (13, 1),
+            (14, 1),
+            (15, 3),
+            (16, 9),
+            (17, 5),
+            (19, 26),
+            (30, 3),
+            (34, 3),
+        ],
+    },
+    AromaticGroup {
+        name: "CFXXFGCOVLKQAW",
+        key: "o_hydroxyl_1",
+        members: &[
+            Member {
+                inchikey: "CFXXFGCOVLKQAW-FOBKFMRFSA-N",
+                smiles: r#"CC[C@@H](C)C[C@@H](C)/C=C(C)/C=C/C=C/C(=O)c1c(O)ncc([C@]2(O)CC[C@@H](O)CC2)c1O"#,
+                reference: &[
+                    (11, 1),
+                    (15, 1),
+                    (16, 15),
+                    (17, 10),
+                    (18, 7),
+                    (19, 26),
+                    (20, 4),
+                    (30, 4),
+                    (34, 1),
+                ],
+            },
+            Member {
+                inchikey: "CFXXFGCOVLKQAW-YLTONLMQSA-N",
+                smiles: r#"CC[C@@H](C)C[C@@H](C)/C=C(C)/C=C/C=C/C(=O)c1c(O)ncc([C@]2(O)CC[C@H](O)CC2)c1O"#,
+                reference: &[
+                    (11, 1),
+                    (15, 1),
+                    (16, 15),
+                    (17, 10),
+                    (18, 7),
+                    (19, 26),
+                    (20, 4),
+                    (30, 4),
+                    (34, 1),
+                ],
+            },
+            Member {
+                inchikey: "CFXXFGCOVLKQAW-ZUOACUPQSA-N",
+                smiles: r#"CC[C@@H](C)C[C@@H](C)/C=C(\C)/C=C/C=C/C(=O)C1=C(C(=CNC1=O)C2(CCC(CC2)O)O)O"#,
+                reference: &[
+                    (11, 1),
+                    (15, 1),
+                    (16, 15),
+                    (17, 10),
+                    (18, 7),
+                    (19, 26),
+                    (20, 4),
+                    (30, 3),
+                    (34, 1),
+                ],
+            },
+        ],
+        canonical: &[
+            (11, 1),
+            (15, 1),
+            (16, 15),
+            (17, 10),
+            (18, 7),
+            (19, 26),
+            (20, 4),
+            (30, 3),
+            (34, 1),
+        ],
+    },
+    AromaticGroup {
+        name: "BZONSJUONOFNNP",
+        key: "o_hydroxyl_1",
+        members: &[
+            Member {
+                inchikey: "BZONSJUONOFNNP-MHSJTTIKSA-N",
+                smiles: r#"C/C=C/C=C/C1=CC2=CC3=C(C(=C2C(=O)N1)O)[C@@]4(CC3)C(=O)C5=C(C6=C(C(=C5C4=O)O)C(=O)C(=CC6=O)OC)O"#,
+                reference: &[
+                    (10, 1),
+                    (11, 1),
+                    (16, 48),
+                    (17, 17),
+                    (18, 1),
+                    (19, 33),
+                    (20, 2),
+                    (29, 1),
+                    (30, 3),
+                    (33, 2),
+                    (34, 3),
+                    (37, 2),
+                    (38, 1),
+                ],
+            },
+            Member {
+                inchikey: "BZONSJUONOFNNP-VNKDHWASSA-N",
+                smiles: r#"C/C=C/C=C/c1cc2cc3c(c(O)c2c(O)n1)C1(CC3)C(=O)c2c(O)c3c(c(O)c2C1=O)C(=O)C(OC)=CC3=O"#,
+                reference: &[
+                    (10, 1),
+                    (11, 1),
+                    (16, 48),
+                    (17, 17),
+                    (18, 1),
+                    (19, 33),
+                    (20, 2),
+                    (29, 1),
+                    (30, 4),
+                    (33, 2),
+                    (34, 3),
+                    (37, 2),
+                    (38, 1),
+                ],
+            },
+        ],
+        canonical: &[
+            (10, 1),
+            (11, 1),
+            (16, 48),
+            (17, 17),
+            (18, 1),
+            (19, 33),
+            (20, 2),
+            (29, 1),
+            (30, 3),
+            (33, 2),
+            (34, 3),
+            (37, 2),
+            (38, 1),
+        ],
+    },
+    AromaticGroup {
+        name: "BFIFMYVVBKSDFE",
+        key: "o_ether_1",
+        members: &[
+            Member {
+                inchikey: "BFIFMYVVBKSDFE-KNMPCJSWSA-N",
+                smiles: r#"C[C@H]1C[C@@H]([C@@H]([C@@H]2[C@@H]1[C@]3([C@@H](C=C2)/C(=C\C[C@@H](/C(=C\[C@@H]4C=C([C@@H](C[C@@]45C(=O)C(=C3O)C(=O)O5)C)CO)/C)O[C@H]6C[C@]([C@H]([C@H](O6)C)NC(=O)OC)(C)N)/C)C)O[C@H]7C[C@H]([C@H]([C@@H](O7)C)O)O[C@H]8C[C@H]([C@H]([C@@H](O8)C)O[C@@H]9C[C@H]([C@H]([C@@H](O9)C)OC)O)O)C"#,
+                reference: &[
+                    (16, 60),
+                    (17, 42),
+                    (18, 19),
+                    (19, 57),
+                    (20, 13),
+                    (27, 1),
+                    (29, 5),
+                    (30, 5),
+                    (34, 3),
+                    (38, 1),
+                ],
+            },
+            Member {
+                inchikey: "BFIFMYVVBKSDFE-SDIMVUDMSA-N",
+                smiles: r#"COC(O)=N[C@@H]1[C@H](C)O[C@@H](OC2C/C=C(/C)[C@H]3C=C[C@@H]4[C@H]([C@H](C)C[C@@H](C)[C@H]4O[C@@H]4C[C@@H](O[C@@H]5C[C@@H](O)[C@@H](O[C@@H]6C[C@@H](O)[C@@H](OC)[C@H](C)O6)[C@H](C)O5)[C@@H](O)[C@H](C)O4)[C@@]3(C)/C(O)=C3/C(=O)OC4(C[C@H](C)C(CO)=C[C@H]4/C=C/2C)C3=O)C[C@@]1(C)N"#,
+                reference: &[
+                    (16, 60),
+                    (17, 42),
+                    (18, 19),
+                    (19, 57),
+                    (20, 13),
+                    (27, 1),
+                    (29, 6),
+                    (30, 5),
+                    (34, 3),
+                    (38, 1),
+                ],
+            },
+        ],
+        canonical: &[
+            (16, 60),
+            (17, 42),
+            (18, 19),
+            (19, 57),
+            (20, 13),
+            (27, 1),
+            (29, 5),
+            (30, 4),
+            (34, 3),
+            (38, 1),
+        ],
+    },
+];
+
+#[test]
+fn lotus_groups_with_aromatic_shifts_give_one_fingerprint_on_and_rdkits_canonical_counts() {
+    for group in AROMATIC_GROUPS {
+        let reference: Vec<_> = group.members.iter().map(|m| dense(m.reference)).collect();
+        for (member, want) in group.members.iter().zip(&reference) {
+            assert_eq!(&fp(member.smiles, OFF), want, "{} off", member.inchikey);
+        }
+        assert!(reference.windows(2).any(|w| w[0] != w[1]), "{}", group.name);
+        let want = dense(group.canonical);
+        for member in group.members {
+            assert_eq!(fp(member.smiles, ON), want, "{} on", member.inchikey);
+        }
+        // The key the group is listed under is the one that differed.
+        let position = default_set()
+            .keys()
+            .iter()
+            .position(|k| k.id() == group.key)
+            .unwrap();
+        assert!(
+            reference
+                .windows(2)
+                .any(|w| w[0][position] != w[1][position]),
+            "{}",
+            group.name
+        );
     }
 }
