@@ -78,6 +78,105 @@ fn amide_and_imidic_acid_forms_share_one_fingerprint_without_any_option() {
     }
 }
 
+/// (canonical form, other tautomer) for the 1,3 shifts of #22; RDKit's canonical tautomer of both is
+/// the first form.
+const KETO_ENOL_PAIRS: &[(&str, &str)] = &[
+    ("CC(C)=O", "CC(O)=C"),
+    ("O=C1CCCCC1", "OC1=CCCCC1"),
+    ("CC(=O)CC(C)=O", "CC(O)=CC(C)=O"),
+    ("CC(=O)CC(C)=O", "CC(=O)C=C(C)O"),
+    ("CC(=O)C", "C=C(C)O"),
+    ("CC(=O)OC", "C=C(O)OC"),
+    ("CC(=O)N(C)C", "C=C(O)N(C)C"),
+    ("CC(=O)NC", "C=C(O)NC"),
+    ("CC(=O)Cc1ccccc1", "CC(O)=Cc1ccccc1"),
+];
+
+const IMINE_ENAMINE_PAIRS: &[(&str, &str)] = &[
+    ("CC=NC", "C=CNC"),
+    ("CC(C)=NC", "CC(=C)NC"),
+    ("CC=N", "C=CN"),
+];
+
+/// Cyclic enamines stay (RDKit's `special imine f` needs an acyclic C=C).
+const ENAMINE_STAYS: &[&str] = &["C1CCC(NC)=CC1"];
+
+const THIOAMIDE_PAIRS: &[(&str, &str)] = &[
+    ("CC(N)=S", "CC(=N)S"),
+    ("CC(=S)NC", "CC(S)=NC"),
+    ("CC(C)=S", "CC(S)=C"),
+    ("S=C1CCCN1", "SC1=NCCC1"),
+];
+
+#[test]
+fn keto_enol_imine_enamine_and_thioamide_forms_share_one_fingerprint() {
+    for &(canonical, other) in KETO_ENOL_PAIRS
+        .iter()
+        .chain(IMINE_ENAMINE_PAIRS)
+        .chain(THIOAMIDE_PAIRS)
+    {
+        let want = fp(canonical, OFF);
+        assert_eq!(fp(canonical, ON), want, "{canonical} is already canonical");
+        assert_eq!(fp(other, ON), want, "{other}");
+    }
+}
+
+#[test]
+fn rdkit_keeps_enamines_the_table_does_not_move() {
+    for smiles in ENAMINE_STAYS {
+        assert_eq!(fp(smiles, ON), fp(smiles, OFF), "{smiles}");
+    }
+    // Dehydroamino acids become N-acylimines, as in RDKit.
+    assert_eq!(
+        fp("CC(=O)NC(=CC)C(=O)OC", ON),
+        fp("CCC(=NC(C)=O)C(=O)OC", OFF)
+    );
+}
+
+#[test]
+fn the_canonical_form_of_a_1_3_shift_is_observable_through_custom_keys() {
+    // Ketone beats enol, imine beats enamine, thioamide beats imidothioic acid.
+    assert_eq!(matches("CC(O)=C", ON, "[CX3](=O)[CH3]"), 2);
+    assert_eq!(matches("CC(O)=C", OFF, "[CX3](=O)[CH3]"), 0);
+    assert_eq!(matches("C=CNC", ON, "[CX3H1](=[NX2]C)[CH3]"), 1);
+    assert_eq!(matches("CC(=N)S", ON, "[CX3](=S)[NX3H2]"), 1);
+    // Both enol OHs of a diketone go back to carbonyls.
+    assert_eq!(key_count("OC(C)=CC(O)=C", ON, "o_hydroxyl_1"), 0);
+    assert_eq!(key_count("OC(C)=CC(O)=C", OFF, "o_hydroxyl_1"), 2);
+}
+
+#[test]
+fn molecules_without_a_1_3_site_are_untouched() {
+    for smiles in [
+        "CC(C)(C)C(=O)C(C)(C)C",
+        "C=CC=C",
+        "CN(C)C=O",
+        "CC(C)=C(C)C",
+        "CN(C)C=C",
+        "CCOCC",
+    ] {
+        assert_eq!(fp(smiles, ON), fp(smiles, OFF), "{smiles}");
+    }
+}
+
+#[test]
+fn a_long_polyketide_and_poly_enol_stay_bounded_and_deterministic() {
+    // 24 beta-diketone units: one connected region with far more than 1,000 tautomers.
+    let keto = format!("C{}", "C(=O)C".repeat(24));
+    let enol = format!("C{}", "C(O)=C".repeat(24));
+    let first = fp(&keto, ON);
+    assert_eq!(fp(&keto, ON), first);
+    assert_eq!(fp(&enol, ON), fp(&enol, ON));
+    // Independent isolated ketones (one region each) all resolve to the ketone.
+    let separate = (0..40).map(|_| "CC(=O)C").collect::<Vec<_>>().join("OCC");
+    let enols = (0..40).map(|_| "CC(O)=C").collect::<Vec<_>>().join("OCC");
+    assert_eq!(fp(&enols, ON), fp(&separate, OFF));
+    // A mixed poly-amide / poly-enol peptide-like chain.
+    let mixed = format!("N{}CC(=O)O", "CC(=O)NCC(O)=C".repeat(10));
+    let reference = format!("N{}CC(=O)O", "CC(=O)NCC(=O)C".repeat(10));
+    assert_eq!(fp(&mixed, ON), fp(&reference, OFF));
+}
+
 #[test]
 fn normalisation_is_the_default_for_every_constructor() {
     let imidic = "CC(=N)O";

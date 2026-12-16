@@ -25,6 +25,12 @@ pub(super) enum Test {
     Aromatic,
     /// `R`: in at least one ring.
     Ring,
+    /// `z{min-max}`: the number of neighbours that are neither carbon nor hydrogen.
+    HeteroNeighbours(u8, u8),
+    /// `R{min-max}`: the number of rings of the symmetrised SSSR through the atom.
+    RingCount(u8, u8),
+    /// `$(*-a)`: has an aromatic neighbour across a single, non-aromatic bond.
+    AromaticSubstituent,
     Not(&'static Self),
     /// `&` / `;`.
     And(&'static [Self]),
@@ -44,6 +50,26 @@ impl Test {
             }
             Self::Aromatic => data.aromatic,
             Self::Ring => data.in_ring,
+            Self::HeteroNeighbours(min, max) => {
+                let count = graph
+                    .neighbours(atom)
+                    .iter()
+                    .filter(|&&(other, _)| graph.atoms[other].element != Some(Element::C))
+                    .count();
+                (usize::from(*min)..=usize::from(*max)).contains(&count)
+            }
+            Self::RingCount(min, max) => {
+                let count = graph
+                    .rings
+                    .iter()
+                    .filter(|ring| ring.atoms.contains(&atom))
+                    .count();
+                (usize::from(*min)..=usize::from(*max)).contains(&count)
+            }
+            Self::AromaticSubstituent => graph.neighbours(atom).iter().any(|&(other, bond)| {
+                let bond = &graph.bonds[bond];
+                graph.atoms[other].aromatic && bond.order == Order::Single && !bond.aromatic
+            }),
             Self::Not(test) => !test.holds(graph, atom),
             Self::And(tests) => tests.iter().all(|test| test.holds(graph, atom)),
             Self::Or(tests) => tests.iter().any(|test| test.holds(graph, atom)),
