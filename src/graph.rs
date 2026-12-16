@@ -279,14 +279,9 @@ impl Graph {
         }
         atoms.sort_unstable();
         // Atoms that take a double bond to another atom of the system.
-        let doubled = |atom: usize| {
-            self.neighbours(atom).iter().any(|&(_, bond)| {
-                self.bonds[bond].aromatic && self.bonds[bond].order == Order::Double
-            })
-        };
         let mut open: Vec<bool> = vec![false; self.atom_count()];
         for &atom in &atoms {
-            open[atom] = doubled(atom);
+            open[atom] = self.has_aromatic_double(atom);
         }
         let mut doubles: Vec<usize> = Vec::new();
         let mut single: Vec<usize> = Vec::new();
@@ -365,11 +360,14 @@ impl Graph {
             return true;
         }
         let (a, b) = self.ends[bond];
-        [a, b].into_iter().all(|atom| {
-            self.neighbours(atom).iter().any(|&(_, other)| {
-                self.bonds[other].aromatic && self.bonds[other].order == Order::Double
-            })
-        })
+        self.has_aromatic_double(a) && self.has_aromatic_double(b)
+    }
+
+    /// Whether `atom` has an aromatic bond of order double in the current Kekulé structure.
+    fn has_aromatic_double(&self, atom: usize) -> bool {
+        self.neighbours(atom)
+            .iter()
+            .any(|&(_, bond)| self.bonds[bond].aromatic && self.bonds[bond].order == Order::Double)
     }
 
     /// Sets the aromatic flags of `atoms` and `bonds` from `assignment`, whose
@@ -420,10 +418,13 @@ impl Graph {
         self.ends[bond]
     }
 
-    /// Whether `atom` has only single bonds, none of them aromatic.
-    pub(super) fn only_single_bonds(&self, atom: usize) -> bool {
-        self.neighbours(atom)
-            .iter()
-            .all(|&(_, bond)| self.bonds[bond].order == Order::Single && !self.bonds[bond].aromatic)
+    /// Whether `atom` is an uncharged carbon with only single bonds, none of
+    /// them aromatic: no ring through it is aromatic.
+    pub(super) fn is_saturated_carbon(&self, atom: usize) -> bool {
+        self.atoms[atom].element == Some(Element::C)
+            && self.atoms[atom].charge == 0
+            && self.neighbours(atom).iter().all(|&(_, bond)| {
+                self.bonds[bond].order == Order::Single && !self.bonds[bond].aromatic
+            })
     }
 }

@@ -21,7 +21,6 @@ mod score;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use elements_rs::Element;
 use smiles_rs::Smiles;
 use smiles_rs::prelude::AromaticityPolicy;
 
@@ -39,6 +38,13 @@ const MAX_PATTERN_ATOMS: usize = 11;
 const TIE_BREAK_RADIUS: usize = 3;
 /// Tautomers a capped enumeration keeps while it improves on its best.
 const BEAM_WIDTH: usize = 64;
+/// Shifts the beam search of a capped region tries, per region, as the caps
+/// bound the enumeration it continues: about a second of work. It stops sooner
+/// when no state enters the beam, which took 800 shifts for half of the
+/// capped regions of a sample of 127,000 LOTUS structures and 16,260 for the
+/// longest; a chain of 24 beta-diketone enols, far from any natural product,
+/// takes 89,772.
+const MAX_BEAM_SHIFTS: usize = 100_000;
 
 /// The canonical tautomer of `smiles`, or `smiles` itself when it has no
 /// mobile hydrogen or is already canonical.
@@ -52,40 +58,46 @@ const BEAM_WIDTH: usize = 64;
 /// reaches, so one common start gives one result for the forms of a molecule that
 /// differ by this shift only (the imidic acids of a peptide).
 pub(crate) fn canonical(smiles: Smiles) -> Smiles {
-    let smiles = normalise(smiles, true);
-    normalise(smiles, false)
+    let smiles = normalise(smiles, Stage::First);
+    normalise(smiles, Stage::Second)
 }
 
-/// One search over the regions of `smiles`, with the rules of the first stage
-/// only when `first_stage_only`.
-fn normalise(smiles: Smiles, first_stage_only: bool) -> Smiles {
+/// Which rules a search applies, see [`canonical`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The heteroatom 1,3 shift only.
+    First,
+    /// Every rule.
+    Second,
+}
+
+impl Stage {
+    fn applies(self, rule: &Rule) -> bool {
+        rule.first_stage || self == Self::Second
+    }
+}
+
+/// One search over the regions of `smiles`, with the rules of `stage`.
+fn normalise(smiles: Smiles, stage: Stage) -> Smiles {
     // Matching before perceiving aromaticity is a cheap filter: perception
     // only turns bonds aromatic, which can remove matches but never add them.
     let mut graph = Graph::new(&smiles);
     let all: Vec<usize> = (0..graph.atom_count()).collect();
-    if find_matches(&graph, first_stage_only, |_| &all).is_empty() {
+    if find_matches(&graph, stage, |_| &all).is_empty() {
         return smiles;
     }
     if graph.perceive(&smiles).is_err() {
         // No Kekulé structure to match the rules against.
         return smiles;
     }
-    let sites = find_matches(&graph, first_stage_only, |_| &all);
+    let sites = find_matches(&graph, stage, |_| &all);
     if sites.is_empty() {
         return smiles;
     }
-    let systems = RingSystems::new(&graph);
-    let mut search = Search {
-        base: &smiles,
-        original: graph.clone(),
-        graph,
-        systems,
-        first_stage_only,
-        perceived: HashMap::new(),
-    };
+    let mut search = Search::new(&smiles, graph, stage);
     let regions = search.regions(&sites);
     search.resolve(regions);
-    match search.rewrite(false) {
+    match search.rewrite(Notation::AsInput) {
         Some(rewrite) => rewrite.apply(&smiles),
         None => smiles,
     }
@@ -106,18 +118,17 @@ struct RuleMatches {
     matches: Vec<Vec<usize>>,
 }
 
-/// Matches of every rule (those of the first stage when `first_stage_only`)
-/// whose first atom is one of `seeds(n)`, `n` being the atoms of the rule's
-/// pattern, leaving out shifts that give an identical molecule (a carboxylic
-/// acid's two oxygens).
+/// Matches of every rule of `stage` whose first atom is one of `seeds(n)`, `n`
+/// being the atoms of the rule's pattern, leaving out shifts that give an
+/// identical molecule (a carboxylic acid's two oxygens).
 fn find_matches<'a>(
     graph: &Graph,
-    first_stage_only: bool,
+    stage: Stage,
     seeds: impl Fn(usize) -> &'a [usize],
 ) -> Vec<RuleMatches> {
     RULES
         .iter()
-        .filter(|rule| rule.first_stage || !first_stage_only)
+        .filter(|rule| stage.applies(rule))
         .filter_map(|rule| {
             let mut matches = Vec::new();
             rule.pattern.for_each_match(
@@ -178,12 +189,9 @@ struct Region {
     /// `reach[d]`: the atoms within `d` bonds of the region. A match that
     /// touches the region and spans `n` atoms starts in `reach[n - 1]`.
     reach: Vec<Vec<usize>>,
-    /// Rings of the ring systems the region's atoms are in, as indices into
-    /// `Graph::rings`. A shift can change the aromaticity of these rings only.
-    rings: Vec<usize>,
-    /// Sorted atoms and bonds of those rings.
-    ring_atoms: Vec<usize>,
-    ring_bonds: Vec<usize>,
+    /// The ring systems the region's atoms are in. A shift can change the
+    /// aromaticity of their rings only.
+    ring_systems: RingSystem,
 }
 
 impl Region {
@@ -223,36 +231,75 @@ impl Region {
             .collect();
         chosen.sort_unstable();
         chosen.dedup();
-        let mut ring_atoms: Vec<usize> = chosen
-            .iter()
-            .flat_map(|&system| systems.atoms[system].iter().copied())
-            .collect();
-        ring_atoms.sort_unstable();
-        let mut ring_bonds: Vec<usize> = chosen
-            .iter()
-            .flat_map(|&system| systems.bonds[system].iter().copied())
-            .collect();
-        ring_bonds.sort_unstable();
-        let rings: Vec<usize> = chosen
-            .iter()
-            .flat_map(|&system| systems.rings[system].iter().copied())
-            .collect();
-        let mut order_bonds = bonds.clone();
-        order_bonds.extend(&ring_bonds);
+        let ring_systems = RingSystem::union(chosen.iter().map(|&system| &systems.all[system]));
+        let mut order_bonds = bonds;
+        order_bonds.extend(&ring_systems.bonds);
         order_bonds.sort_unstable();
         order_bonds.dedup();
         Self {
             atoms,
             order_bonds,
             reach,
-            rings,
-            ring_atoms,
-            ring_bonds,
+            ring_systems,
         }
     }
 
     fn contains(&self, atom: usize) -> bool {
         self.atoms.binary_search(&atom).is_ok()
+    }
+}
+
+/// Disjoint sets of atoms.
+struct AtomSets {
+    parent: Vec<usize>,
+}
+
+impl AtomSets {
+    /// One set per atom.
+    fn new(atom_count: usize) -> Self {
+        Self {
+            parent: (0..atom_count).collect(),
+        }
+    }
+
+    /// The representative of the set of `atom`.
+    fn root(&mut self, mut atom: usize) -> usize {
+        while self.parent[atom] != atom {
+            self.parent[atom] = self.parent[self.parent[atom]];
+            atom = self.parent[atom];
+        }
+        atom
+    }
+
+    /// Joins the set of `other` to the set of `atom`, whose representative stays.
+    fn join(&mut self, atom: usize, other: usize) {
+        let (atom, other) = (self.root(atom), self.root(other));
+        self.parent[other] = atom;
+    }
+}
+
+/// Atoms, bonds and rings of a ring system, or of several.
+#[derive(Default)]
+struct RingSystem {
+    /// Sorted atoms and bonds.
+    atoms: Vec<usize>,
+    bonds: Vec<usize>,
+    /// Indices into `Graph::rings`.
+    rings: Vec<usize>,
+}
+
+impl RingSystem {
+    /// The union of disjoint `systems`.
+    fn union<'a>(systems: impl Iterator<Item = &'a Self>) -> Self {
+        let mut union = Self::default();
+        for system in systems {
+            union.atoms.extend(&system.atoms);
+            union.bonds.extend(&system.bonds);
+            union.rings.extend(&system.rings);
+        }
+        union.atoms.sort_unstable();
+        union.bonds.sort_unstable();
+        union
     }
 }
 
@@ -265,71 +312,55 @@ const MAX_SATURATED_RING_CARBONS: usize = 3;
 /// rings that share an atom. Atoms of one system belong to one region, so
 /// that regions never share an aromatic flag or a Kekulé structure.
 struct RingSystems {
-    /// Sorted atoms, bonds and ring indices (into `Graph::rings`) of each system.
-    atoms: Vec<Vec<usize>>,
-    bonds: Vec<Vec<usize>>,
-    rings: Vec<Vec<usize>>,
+    all: Vec<RingSystem>,
     /// The system of each atom.
     of_atom: Vec<Option<usize>>,
 }
 
 impl RingSystems {
     fn new(graph: &Graph) -> Self {
-        let mut parent: Vec<usize> = (0..graph.atom_count()).collect();
-        fn root(parent: &mut [usize], mut atom: usize) -> usize {
-            while parent[atom] != atom {
-                parent[atom] = parent[parent[atom]];
-                atom = parent[atom];
-            }
-            atom
-        }
+        let mut sets = AtomSets::new(graph.atom_count());
         let capable: Vec<usize> = (0..graph.rings.len())
             .filter(|&ring| {
                 graph.rings[ring]
                     .atoms
                     .iter()
-                    .filter(|&&atom| {
-                        graph.atoms[atom].element == Some(Element::C)
-                            && graph.atoms[atom].charge == 0
-                            && graph.only_single_bonds(atom)
-                    })
+                    .filter(|&&atom| graph.is_saturated_carbon(atom))
                     .count()
                     <= MAX_SATURATED_RING_CARBONS
             })
             .collect();
         for &ring in &capable {
-            let first = root(&mut parent, graph.rings[ring].atoms[0]);
+            let first = graph.rings[ring].atoms[0];
             for &atom in &graph.rings[ring].atoms {
-                let other = root(&mut parent, atom);
-                parent[other] = first;
+                sets.join(first, atom);
             }
         }
-        let mut system_of_root = vec![usize::MAX; parent.len()];
+        let mut system_of_root = vec![usize::MAX; graph.atom_count()];
         let mut systems = Self {
-            atoms: Vec::new(),
-            bonds: Vec::new(),
-            rings: Vec::new(),
-            of_atom: vec![None; parent.len()],
+            all: Vec::new(),
+            of_atom: vec![None; graph.atom_count()],
         };
         for &ring in &capable {
-            let root = root(&mut parent, graph.rings[ring].atoms[0]);
+            let root = sets.root(graph.rings[ring].atoms[0]);
             if system_of_root[root] == usize::MAX {
-                system_of_root[root] = systems.atoms.len();
-                systems.atoms.push(Vec::new());
-                systems.bonds.push(Vec::new());
-                systems.rings.push(Vec::new());
+                system_of_root[root] = systems.all.len();
+                systems.all.push(RingSystem::default());
             }
             let system = system_of_root[root];
-            systems.atoms[system].extend(&graph.rings[ring].atoms);
-            systems.bonds[system].extend(&graph.rings[ring].bonds);
-            systems.rings[system].push(ring);
+            let data = &mut systems.all[system];
+            data.atoms.extend(&graph.rings[ring].atoms);
+            data.bonds.extend(&graph.rings[ring].bonds);
+            data.rings.push(ring);
             for &atom in &graph.rings[ring].atoms {
                 systems.of_atom[atom] = Some(system);
             }
         }
-        for list in systems.atoms.iter_mut().chain(&mut systems.bonds) {
-            list.sort_unstable();
-            list.dedup();
+        for system in &mut systems.all {
+            for list in [&mut system.atoms, &mut system.bonds] {
+                list.sort_unstable();
+                list.dedup();
+            }
         }
         systems
     }
@@ -343,6 +374,25 @@ enum Enumeration {
     Grow(Vec<usize>),
 }
 
+/// What the perception of a region's ring systems depends on: the hydrogens
+/// of their atoms and the orders of the bonds around them.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PerceptionKey {
+    /// The first atom of the ring systems, which tells regions apart.
+    first_atom: usize,
+    /// Per ring-system atom: its hydrogens, then the order of each of its bonds.
+    shape: Vec<u8>,
+}
+
+/// How a tautomer is written as SMILES.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notation {
+    /// Aromatic systems as the input has them, unless a shift changed one.
+    AsInput,
+    /// Aromatic systems as Kekulé structures.
+    Kekule,
+}
+
 struct Search<'a> {
     base: &'a Smiles,
     /// The input tautomer.
@@ -350,47 +400,49 @@ struct Search<'a> {
     /// The tautomer under evaluation.
     graph: Graph,
     systems: RingSystems,
-    /// Whether the search applies the rules of the first stage only.
-    first_stage_only: bool,
+    /// The rules the search applies.
+    stage: Stage,
     /// Aromatic flags of ring systems already perceived, by `perception_key`.
-    perceived: HashMap<(usize, Vec<u8>), Vec<bool>>,
+    perceived: HashMap<PerceptionKey, Vec<bool>>,
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
+    /// A search that starts from `graph`, the tautomer `base` writes.
+    fn new(base: &'a Smiles, graph: Graph, stage: Stage) -> Self {
+        Self {
+            base,
+            original: graph.clone(),
+            systems: RingSystems::new(&graph),
+            graph,
+            stage,
+            perceived: HashMap::new(),
+        }
+    }
+
     /// Groups the atoms of overlapping matches into regions.
     fn regions(&self, sites: &[RuleMatches]) -> Vec<Region> {
-        let mut parent: Vec<usize> = (0..self.graph.atom_count()).collect();
-        fn root(parent: &mut [usize], mut atom: usize) -> usize {
-            while parent[atom] != atom {
-                parent[atom] = parent[parent[atom]];
-                atom = parent[atom];
-            }
-            atom
-        }
+        let atom_count = self.graph.atom_count();
+        let mut sets = AtomSets::new(atom_count);
         let in_site = in_site(&self.graph, sites);
         for mapping in sites.iter().flat_map(|site| &site.matches) {
-            let first = root(&mut parent, mapping[0]);
             for &atom in mapping {
-                let other = root(&mut parent, atom);
-                parent[other] = first;
+                sets.join(mapping[0], atom);
             }
         }
         // Shifts in one ring system can change each other's aromaticity.
-        let mut anchor = vec![usize::MAX; self.systems.atoms.len()];
-        for atom in (0..parent.len()).filter(|&atom| in_site[atom]) {
+        let mut anchor = vec![usize::MAX; self.systems.all.len()];
+        for atom in (0..atom_count).filter(|&atom| in_site[atom]) {
             if let Some(system) = self.systems.of_atom[atom] {
                 if anchor[system] == usize::MAX {
                     anchor[system] = atom;
                 } else {
-                    let (a, b) = (root(&mut parent, anchor[system]), root(&mut parent, atom));
-                    parent[b] = a;
+                    sets.join(anchor[system], atom);
                 }
             }
         }
-        let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); parent.len()];
-        for atom in (0..parent.len()).filter(|&atom| in_site[atom]) {
-            let root = root(&mut parent, atom);
-            grouped[root].push(atom);
+        let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); atom_count];
+        for atom in (0..atom_count).filter(|&atom| in_site[atom]) {
+            grouped[sets.root(atom)].push(atom);
         }
         grouped
             .into_iter()
@@ -423,7 +475,7 @@ impl Search<'_> {
                     taken[index] = true;
                     loop {
                         let mut absorbed = vec![false; self.graph.atom_count()];
-                        let mut systems = vec![false; self.systems.atoms.len()];
+                        let mut systems = vec![false; self.systems.all.len()];
                         for &atom in &atoms {
                             absorbed[atom] = true;
                             if let Some(system) = self.systems.of_atom[atom] {
@@ -486,9 +538,7 @@ impl Search<'_> {
             self.load(region, &current);
             let aromatic = self.has_aromatic_ring(region);
             next += 1;
-            for site in find_matches(&self.graph, self.first_stage_only, |atoms| {
-                &region.reach[atoms - 1]
-            }) {
+            for site in find_matches(&self.graph, self.stage, |atoms| &region.reach[atoms - 1]) {
                 // A match with no atom in the region belongs to another region.
                 let rule = site.rule;
                 let (inside, touching): (Vec<_>, Vec<_>) = site
@@ -509,10 +559,7 @@ impl Search<'_> {
                         capped = true;
                         break 'search;
                     }
-                    self.apply(rule, &mapping);
-                    self.reperceive(region, aromatic);
-                    let product = self.capture(region);
-                    self.load(region, &current);
+                    let product = self.shifted(region, rule, &mapping, &current, aromatic);
                     if seen.insert(product.key.clone()) {
                         states.push(product);
                     }
@@ -520,7 +567,7 @@ impl Search<'_> {
             }
         }
         if capped {
-            let best = self.beam(region, &states);
+            let (best, _) = self.beam(region, &states, MAX_BEAM_SHIFTS);
             if seen.insert(best.key.clone()) {
                 states.push(best);
             }
@@ -532,19 +579,20 @@ impl Search<'_> {
     /// Where a capped enumeration stops, the best state found so far depends on
     /// the input form. Continue with a beam search over single shifts: keep the
     /// `BEAM_WIDTH` highest-scoring states, expand those not expanded yet, and
-    /// repeat until no new state enters the beam. Every form of a molecule then
-    /// ends in the same tautomer unless the forms are far apart; the work is
-    /// bounded by the beam, not by `2^k`.
-    fn beam(&mut self, region: &Region, states: &[State]) -> State {
+    /// repeat until no new state enters the beam or `budget` shifts have been
+    /// tried. Every form of a molecule then ends in the same tautomer unless the
+    /// forms are far apart; the work is bounded by the budget, not by `2^k`, and
+    /// the shifts are tried in a fixed order, so the same states give the same result.
+    /// Returns the highest-scoring state reached, the first found among equals,
+    /// and the number of shifts tried.
+    fn beam(&mut self, region: &Region, states: &[State], budget: usize) -> (State, usize) {
         let mut seen: HashSet<Key> = states.iter().map(|state| state.key.clone()).collect();
         let mut beam: Vec<(i32, State)> = states
             .iter()
-            .map(|state| {
-                self.load(region, state);
-                (score::score(&self.graph, region), state.clone())
-            })
+            .map(|state| (self.score_of(region, state), state.clone()))
             .collect();
         let mut expanded: HashSet<Key> = HashSet::new();
+        let mut shifts = 0;
         loop {
             // Stable, so that equal scores keep the order they were found in.
             beam.sort_by_key(|&(score, _)| Reverse(score));
@@ -555,30 +603,55 @@ impl Search<'_> {
                 .map(|(_, state)| state.clone())
                 .collect();
             if fresh.is_empty() {
-                return beam.swap_remove(0).1;
+                return (beam.swap_remove(0).1, shifts);
             }
             for current in &fresh {
                 self.load(region, current);
                 let aromatic = self.has_aromatic_ring(region);
-                for site in find_matches(&self.graph, self.first_stage_only, |atoms| {
-                    &region.reach[atoms - 1]
-                }) {
+                for site in find_matches(&self.graph, self.stage, |atoms| &region.reach[atoms - 1])
+                {
                     for mapping in site
                         .matches
                         .iter()
                         .filter(|mapping| mapping.iter().all(|&atom| region.contains(atom)))
                     {
-                        self.apply(site.rule, mapping);
-                        self.reperceive(region, aromatic);
-                        let product = self.capture(region);
-                        if seen.insert(product.key.clone()) {
-                            beam.push((score::score(&self.graph, region), product));
+                        if shifts == budget {
+                            beam.sort_by_key(|&(score, _)| Reverse(score));
+                            return (beam.swap_remove(0).1, shifts);
                         }
-                        self.load(region, current);
+                        shifts += 1;
+                        let product = self.shifted(region, site.rule, mapping, current, aromatic);
+                        if seen.insert(product.key.clone()) {
+                            beam.push((self.score_of(region, &product), product));
+                            self.load(region, current);
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// The tautomer that `mapping` of `rule` makes of `from`, which is loaded
+    /// and has an aromatic ring when `aromatic`. Leaves `from` loaded.
+    fn shifted(
+        &mut self,
+        region: &Region,
+        rule: &Rule,
+        mapping: &[usize],
+        from: &State,
+        aromatic: bool,
+    ) -> State {
+        self.apply(rule, mapping);
+        self.reperceive(region, aromatic);
+        let product = self.capture(region);
+        self.load(region, from);
+        product
+    }
+
+    /// The score of `state`, which it leaves loaded.
+    fn score_of(&mut self, region: &Region, state: &State) -> i32 {
+        self.load(region, state);
+        score::score(&self.graph, region)
     }
 
     /// Moves the hydrogen from the first to the last atom of `mapping` and
@@ -607,7 +680,8 @@ impl Search<'_> {
     /// Whether any atom of the region's ring systems is aromatic.
     fn has_aromatic_ring(&self, region: &Region) -> bool {
         region
-            .ring_atoms
+            .ring_systems
+            .atoms
             .iter()
             .any(|&atom| self.graph.atoms[atom].aromatic)
     }
@@ -628,7 +702,8 @@ impl Search<'_> {
         }
         // The ring systems and their neighbours are enough to perceive them.
         let mut kept: Vec<usize> = region
-            .ring_atoms
+            .ring_systems
+            .atoms
             .iter()
             .flat_map(|&atom| {
                 std::iter::once(atom).chain(self.graph.neighbours(atom).iter().map(|&(a, _)| a))
@@ -637,36 +712,44 @@ impl Search<'_> {
         kept.sort_unstable();
         kept.dedup();
         let assignment = self
-            .tautomer_smiles(Some(&kept), true)
+            .fragment(&kept, Notation::Kekule)
             .aromaticity_assignment_for(AromaticityPolicy::RdkitDefault);
-        self.graph
-            .set_aromaticity(&region.ring_atoms, &region.ring_bonds, &kept, &assignment);
+        self.graph.set_aromaticity(
+            &region.ring_systems.atoms,
+            &region.ring_systems.bonds,
+            &kept,
+            &assignment,
+        );
         let flags = self.aromatic_flags(region);
         self.perceived.insert(key, flags);
     }
 
-    /// What the perception of the region's ring systems depends on: the
-    /// hydrogens of their atoms and the orders of the bonds around them.
-    fn perception_key(&self, region: &Region) -> (usize, Vec<u8>) {
-        let mut key = Vec::with_capacity(region.ring_atoms.len() * 4);
-        for &atom in &region.ring_atoms {
-            key.push(self.graph.atoms[atom].hydrogens);
+    fn perception_key(&self, region: &Region) -> PerceptionKey {
+        let atoms = &region.ring_systems.atoms;
+        let mut shape = Vec::with_capacity(atoms.len() * 4);
+        for &atom in atoms {
+            shape.push(self.graph.atoms[atom].hydrogens);
             for &(_, bond) in self.graph.neighbours(atom) {
-                key.push(self.graph.bonds[bond].order as u8);
+                // `Order` has three variants: its discriminant fits a byte.
+                shape.push(self.graph.bonds[bond].order as u8);
             }
         }
-        (region.ring_atoms[0], key)
+        PerceptionKey {
+            first_atom: atoms[0],
+            shape,
+        }
     }
 
     /// Aromatic flags of the region's ring-system atoms, then bonds.
     fn aromatic_flags(&self, region: &Region) -> Vec<bool> {
-        region
-            .ring_atoms
+        let systems = &region.ring_systems;
+        systems
+            .atoms
             .iter()
             .map(|&atom| self.graph.atoms[atom].aromatic)
             .chain(
-                region
-                    .ring_bonds
+                systems
+                    .bonds
                     .iter()
                     .map(|&bond| self.graph.bonds[bond].aromatic),
             )
@@ -674,11 +757,12 @@ impl Search<'_> {
     }
 
     fn set_aromatic_flags(&mut self, region: &Region, flags: &[bool]) {
-        let (atoms, bonds) = flags.split_at(region.ring_atoms.len());
-        for (&atom, &aromatic) in region.ring_atoms.iter().zip(atoms) {
+        let systems = &region.ring_systems;
+        let (atoms, bonds) = flags.split_at(systems.atoms.len());
+        for (&atom, &aromatic) in systems.atoms.iter().zip(atoms) {
             self.graph.atoms[atom].aromatic = aromatic;
         }
-        for (&bond, &aromatic) in region.ring_bonds.iter().zip(bonds) {
+        for (&bond, &aromatic) in systems.bonds.iter().zip(bonds) {
             self.graph.bonds[bond].aromatic = aromatic;
         }
     }
@@ -686,12 +770,11 @@ impl Search<'_> {
     /// Whether a ring through the region could be aromatic: rings with a
     /// saturated carbon never are.
     fn may_be_aromatic(&self, region: &Region) -> bool {
-        region.rings.iter().any(|&ring| {
-            !self.graph.rings[ring].atoms.iter().any(|&atom| {
-                self.graph.atoms[atom].element == Some(Element::C)
-                    && self.graph.atoms[atom].charge == 0
-                    && self.graph.only_single_bonds(atom)
-            })
+        region.ring_systems.rings.iter().any(|&ring| {
+            !self.graph.rings[ring]
+                .atoms
+                .iter()
+                .any(|&atom| self.graph.is_saturated_carbon(atom))
         })
     }
 
@@ -734,18 +817,16 @@ impl Search<'_> {
         self.set_aromatic_flags(region, &state.key.aromatic);
     }
 
-    /// Loads the best of `states` into `self.graph`: highest score, then
-    /// smallest canonical SMILES, then first found (the input first).
+    /// Loads the best of `states` into `self.graph`: highest score, then the
+    /// smallest canonical text of the region's surroundings, then of the whole
+    /// molecule, then first found (the input first).
     fn pick(&mut self, region: &Region, states: &[State]) {
         if states.len() == 1 {
             return;
         }
         let scores: Vec<i32> = states
             .iter()
-            .map(|state| {
-                self.load(region, state);
-                score::score(&self.graph, region)
-            })
+            .map(|state| self.score_of(region, state))
             .collect();
         let best = scores
             .iter()
@@ -789,13 +870,13 @@ impl Search<'_> {
     }
 
     /// The edits that turn the input into the current tautomer; `None` when it
-    /// is the input. A shift through an aromatic bond, or `kekule`, writes the
-    /// molecule's aromatic systems as Kekulé structures, whose bonds the shift
-    /// has changed.
-    fn rewrite(&self, kekule: bool) -> Option<Rewrite> {
+    /// is the input. A shift through an aromatic bond, or `notation` of
+    /// [`Notation::Kekule`], writes the molecule's aromatic systems as Kekulé
+    /// structures, whose bonds the shift has changed.
+    fn rewrite(&self, notation: Notation) -> Option<Rewrite> {
         let mut rewrite = Rewrite::new(self.graph.atom_count());
         let mut changed = false;
-        let mut kekule = kekule;
+        let mut kekule = notation == Notation::Kekule;
         for (atom, (now, was)) in self
             .graph
             .atoms
@@ -804,9 +885,11 @@ impl Search<'_> {
             .enumerate()
         {
             if now.hydrogens != was.hydrogens {
-                rewrite.hydrogen_delta[atom] =
+                rewrite.add_hydrogens(
+                    atom,
                     i8::try_from(i16::from(now.hydrogens) - i16::from(was.hydrogens))
-                        .expect("a shift moves one hydrogen");
+                        .expect("a shift moves one hydrogen"),
+                );
                 changed = true;
             }
         }
@@ -824,57 +907,60 @@ impl Search<'_> {
             .enumerate()
         {
             if now.order != was.order {
-                rewrite
-                    .bond_orders
-                    .insert(self.graph.ends(bond), now.order.bond());
+                rewrite.set_bond(self.graph.ends(bond), now.order.bond());
                 changed = true;
                 kekule |= now.aromatic || written_aromatic(bond);
             }
         }
         if kekule {
-            rewrite.dearomatise = true;
+            rewrite.write_kekule();
             for bond in (0..self.graph.bonds.len())
                 .filter(|&bond| written_aromatic(bond) || self.graph.bonds[bond].aromatic)
             {
-                rewrite
-                    .bond_orders
-                    .insert(self.graph.ends(bond), self.graph.bonds[bond].order.bond());
+                rewrite.set_bond(self.graph.ends(bond), self.graph.bonds[bond].order.bond());
             }
         }
         (changed || kekule).then_some(rewrite)
     }
 
-    /// The current tautomer, or with `keep` only the given atoms. `kekule` writes
-    /// aromatic systems as Kekulé structures.
-    fn tautomer_smiles(&self, keep: Option<&[usize]>, kekule: bool) -> Smiles {
-        let rewrite = match (self.rewrite(kekule), keep) {
-            (None, None) => return self.base.clone(),
-            (rewrite, _) => rewrite.unwrap_or_else(|| Rewrite::new(self.graph.atom_count())),
-        };
-        let rewrite = match keep {
-            Some(keep) => {
-                let mut rewrite = rewrite;
-                rewrite.removed.fill(true);
-                for &atom in keep {
-                    rewrite.removed[atom] = false;
-                }
-                rewrite
-            }
-            None => rewrite,
-        };
+    /// The current tautomer.
+    fn tautomer(&self) -> Smiles {
+        match self.rewrite(Notation::AsInput) {
+            Some(rewrite) => rewrite.apply(self.base),
+            None => self.base.clone(),
+        }
+    }
+
+    /// The atoms `keep` of the current tautomer, bonded as in it.
+    fn fragment(&self, keep: &[usize], notation: Notation) -> Smiles {
+        let mut rewrite = self
+            .rewrite(notation)
+            .unwrap_or_else(|| Rewrite::new(self.graph.atom_count()));
+        rewrite.keep_only(keep);
         rewrite.apply(self.base)
     }
 
-    /// Canonical text of the region and its surroundings in the current tautomer.
+    /// Canonical text of the region and its surroundings (`TIE_BREAK_RADIUS`
+    /// bonds out) in the current tautomer.
+    ///
+    /// Breaks ties between tautomers of a region before the whole molecule's
+    /// canonical text does, so that the choice for one region does not depend
+    /// on the other regions: regions resolve one after another, and while a
+    /// region is chosen the regions not yet resolved are still in the form the
+    /// input writes them, so the whole molecule's text would differ with the
+    /// input's form of those regions and, on a tie, tip the choice. The
+    /// surroundings of the region are the same in every form of the input
+    /// unless another region sits within the radius, which the whole-molecule
+    /// text then settles.
     fn neighbourhood_text(&self, region: &Region) -> String {
-        self.tautomer_smiles(Some(&region.reach[TIE_BREAK_RADIUS]), false)
+        self.fragment(&region.reach[TIE_BREAK_RADIUS], Notation::AsInput)
             .canonicalize()
             .render()
     }
 
     /// Canonical text of the whole current tautomer.
     fn canonical_text(&self) -> String {
-        self.tautomer_smiles(None, false).canonicalize().render()
+        self.tautomer().canonicalize().render()
     }
 }
 
@@ -882,28 +968,28 @@ impl Search<'_> {
 mod tests {
     use super::*;
 
-    /// Tautomers enumerated for the only region of `smiles`.
-    fn tautomers(smiles: &str) -> usize {
+    /// Runs `check` on the search, the only region and the enumerated tautomers of `smiles`.
+    fn in_only_region<T>(
+        smiles: &str,
+        check: impl FnOnce(&mut Search, &Region, Vec<State>) -> T,
+    ) -> T {
         let smiles: Smiles = smiles.parse().unwrap();
         let mut graph = Graph::new(&smiles);
         graph.perceive(&smiles).unwrap();
         let all: Vec<usize> = (0..graph.atom_count()).collect();
-        let sites = find_matches(&graph, false, |_| &all);
-        let systems = RingSystems::new(&graph);
-        let mut search = Search {
-            base: &smiles,
-            original: graph.clone(),
-            graph,
-            systems,
-            first_stage_only: false,
-            perceived: HashMap::new(),
-        };
+        let sites = find_matches(&graph, Stage::Second, |_| &all);
+        let mut search = Search::new(&smiles, graph, Stage::Second);
         let regions = search.regions(&sites);
         assert_eq!(regions.len(), 1);
         match search.enumerate(&regions[0]) {
-            Enumeration::Tautomers(states) => states.len(),
+            Enumeration::Tautomers(states) => check(&mut search, &regions[0], states),
             Enumeration::Grow(_) => panic!("region cannot grow"),
         }
+    }
+
+    /// Tautomers enumerated for the only region of `smiles`.
+    fn tautomers(smiles: &str) -> usize {
+        in_only_region(smiles, |_, _, states| states.len())
     }
 
     #[test]
@@ -917,6 +1003,20 @@ mod tests {
     #[test]
     fn enumeration_stops_at_the_tautomer_cap() {
         let chain = format!("N{}", "C(=O)N".repeat(16));
-        assert_eq!(tautomers(&chain), MAX_TAUTOMERS);
+        assert_eq!(tautomers(&chain), 1000);
+    }
+
+    #[test]
+    fn the_beam_search_of_a_capped_region_stops_at_its_budget_with_a_fixed_result() {
+        // A chain of 16 acylureas hits the caps: the beam search has work to do.
+        let chain = format!("N{}", "C(=O)N".repeat(16));
+        in_only_region(&chain, |search, region, states| {
+            let (_, unbounded) = search.beam(region, &states, usize::MAX);
+            assert!(unbounded > 200, "{unbounded}");
+            let (best, shifts) = search.beam(region, &states, 200);
+            assert_eq!(shifts, 200);
+            let (again, _) = search.beam(region, &states, 200);
+            assert_eq!(again.key, best.key);
+        });
     }
 }
