@@ -49,41 +49,26 @@ jobs:
     name: biosynthesizer
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    env:
-      HAS_BIOSYNTHESIZER_TOKEN: ${{ secrets.BIOSYNTHESIZER_READ_TOKEN != '' }}
     steps:
-      - name: Skip without the biosynthesizer read token
-        if: env.HAS_BIOSYNTHESIZER_TOKEN != 'true'
-        run: |
-          message='Skipped biosynthesizer. This run has no BIOSYNTHESIZER_READ_TOKEN, as in pull requests from forks.'
-          printf '::notice::%s\n' "$message"
-          printf -- '- %s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.HAS_BIOSYNTHESIZER_TOKEN == 'true'
         with:
           path: tautome-rs
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.HAS_BIOSYNTHESIZER_TOKEN == 'true'
         with:
           repository: commons-research/biosynthesizer
-          token: ${{ secrets.BIOSYNTHESIZER_READ_TOKEN }}
           path: biosynthesizer
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        if: env.HAS_BIOSYNTHESIZER_TOKEN == 'true'
         with:
           toolchain: stable
 
       - name: Resolve dependencies against this pull request
-        if: env.HAS_BIOSYNTHESIZER_TOKEN == 'true'
         working-directory: biosynthesizer
         run: cargo update --config "$TAUTOME_PATCH"
 
       - name: Run the tests
-        if: env.HAS_BIOSYNTHESIZER_TOKEN == 'true'
         working-directory: biosynthesizer
         run: cargo test --release --workspace --all-features --config "$TAUTOME_PATCH"
