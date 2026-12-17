@@ -21,11 +21,13 @@ mod score;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+use elements_rs::Element;
 use smiles_rs::Smiles;
 use smiles_rs::prelude::AromaticityPolicy;
 
 use self::graph::{Graph, Order};
 use self::rules::{RULES, Rule};
+use crate::HydrogenShifts;
 use crate::rewrite::Rewrite;
 
 /// RDKit's `maxTautomers` default, per region.
@@ -46,8 +48,11 @@ const BEAM_WIDTH: usize = 64;
 /// takes 89,772.
 const MAX_BEAM_SHIFTS: usize = 100_000;
 
-/// The canonical tautomer of `smiles`, or `smiles` itself when it has no
-/// mobile hydrogen or is already canonical.
+/// The canonical tautomer of `smiles`, or `None` when `smiles` has no mobile
+/// hydrogen or is already canonical.
+///
+/// Ties are broken by canonical text and capped regions depend on the order of
+/// bonds, so `smiles` must be written without stereochemistry by [`Rewrite`].
 ///
 /// Two stages, each a search over the regions of the molecule it is given. The
 /// first applies the heteroatom 1,3 shift only (amide and imidic acid, thioamide,
@@ -57,9 +62,12 @@ const MAX_BEAM_SHIFTS: usize = 100_000;
 /// starts from and, where a cap ends an enumeration, returns what that start
 /// reaches, so one common start gives one result for the forms of a molecule that
 /// differ by this shift only (the imidic acids of a peptide).
-pub(crate) fn canonical(smiles: Smiles) -> Smiles {
-    let smiles = normalise(smiles, Stage::First);
-    normalise(smiles, Stage::Second)
+pub(crate) fn canonical(smiles: &Smiles, shifts: HydrogenShifts) -> Option<Smiles> {
+    let scope = |stage| Scope { stage, shifts };
+    match normalise(smiles, scope(Stage::First)) {
+        Some(first) => normalise(&first, scope(Stage::Second)).or(Some(first)),
+        None => normalise(smiles, scope(Stage::Second)),
+    }
 }
 
 /// Which rules a search applies, see [`canonical`].
@@ -77,30 +85,46 @@ impl Stage {
     }
 }
 
-/// One search over the regions of `smiles`, with the rules of `stage`.
-fn normalise(smiles: Smiles, stage: Stage) -> Smiles {
+/// The rules and the hydrogen shifts a search applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scope {
+    stage: Stage,
+    shifts: HydrogenShifts,
+}
+
+impl Scope {
+    /// Whether a match of a rule, from the hydrogen's donor to its acceptor, moves a hydrogen `shifts` allows.
+    fn allows(self, graph: &Graph, mapping: &[usize]) -> bool {
+        match self.shifts {
+            HydrogenShifts::All => true,
+            HydrogenShifts::BetweenHeteroatoms => [mapping[0], mapping[mapping.len() - 1]]
+                .into_iter()
+                .all(|atom| graph.atoms[atom].element != Some(Element::C)),
+        }
+    }
+}
+
+/// One search over the regions of `smiles` within `scope`; `None` when it keeps `smiles`.
+fn normalise(smiles: &Smiles, scope: Scope) -> Option<Smiles> {
     // Matching before perceiving aromaticity is a cheap filter: perception
     // only turns bonds aromatic, which can remove matches but never add them.
-    let mut graph = Graph::new(&smiles);
+    let mut graph = Graph::new(smiles);
     let all: Vec<usize> = (0..graph.atom_count()).collect();
-    if find_matches(&graph, stage, |_| &all).is_empty() {
-        return smiles;
+    if find_matches(&graph, scope, |_| &all).is_empty() {
+        return None;
     }
-    if graph.perceive(&smiles).is_err() {
-        // No Kekulé structure to match the rules against.
-        return smiles;
-    }
-    let sites = find_matches(&graph, stage, |_| &all);
+    // Without a Kekulé structure there is nothing to match the rules against.
+    graph.perceive(smiles).ok()?;
+    let sites = find_matches(&graph, scope, |_| &all);
     if sites.is_empty() {
-        return smiles;
+        return None;
     }
-    let mut search = Search::new(&smiles, graph, stage);
+    let mut search = Search::new(smiles, graph, scope);
     let regions = search.regions(&sites);
     search.resolve(regions);
-    match search.rewrite(Notation::AsInput) {
-        Some(rewrite) => rewrite.apply(&smiles),
-        None => smiles,
-    }
+    search
+        .rewrite(Notation::AsInput)
+        .map(|rewrite| rewrite.apply(smiles))
 }
 
 /// Which atoms are in a match of `sites`.
@@ -118,24 +142,24 @@ struct RuleMatches {
     matches: Vec<Vec<usize>>,
 }
 
-/// Matches of every rule of `stage` whose first atom is one of `seeds(n)`, `n`
+/// Matches within `scope` of every rule whose first atom is one of `seeds(n)`, `n`
 /// being the atoms of the rule's pattern, leaving out shifts that give an
 /// identical molecule (a carboxylic acid's two oxygens).
 fn find_matches<'a>(
     graph: &Graph,
-    stage: Stage,
+    scope: Scope,
     seeds: impl Fn(usize) -> &'a [usize],
 ) -> Vec<RuleMatches> {
     RULES
         .iter()
-        .filter(|rule| stage.applies(rule))
+        .filter(|rule| scope.stage.applies(rule))
         .filter_map(|rule| {
             let mut matches = Vec::new();
             rule.pattern.for_each_match(
                 graph,
                 seeds(rule.pattern.atoms.len()).iter().copied(),
                 &mut |mapping| {
-                    if !is_symmetric(graph, mapping) {
+                    if !is_symmetric(graph, mapping) && scope.allows(graph, mapping) {
                         matches.push(mapping.to_vec());
                     }
                 },
@@ -400,21 +424,21 @@ struct Search<'a> {
     /// The tautomer under evaluation.
     graph: Graph,
     systems: RingSystems,
-    /// The rules the search applies.
-    stage: Stage,
+    /// The rules and shifts the search applies.
+    scope: Scope,
     /// Aromatic flags of ring systems already perceived, by `perception_key`.
     perceived: HashMap<PerceptionKey, Vec<bool>>,
 }
 
 impl<'a> Search<'a> {
     /// A search that starts from `graph`, the tautomer `base` writes.
-    fn new(base: &'a Smiles, graph: Graph, stage: Stage) -> Self {
+    fn new(base: &'a Smiles, graph: Graph, scope: Scope) -> Self {
         Self {
             base,
             original: graph.clone(),
             systems: RingSystems::new(&graph),
             graph,
-            stage,
+            scope,
             perceived: HashMap::new(),
         }
     }
@@ -538,7 +562,7 @@ impl<'a> Search<'a> {
             self.load(region, &current);
             let aromatic = self.has_aromatic_ring(region);
             next += 1;
-            for site in find_matches(&self.graph, self.stage, |atoms| &region.reach[atoms - 1]) {
+            for site in find_matches(&self.graph, self.scope, |atoms| &region.reach[atoms - 1]) {
                 // A match with no atom in the region belongs to another region.
                 let rule = site.rule;
                 let (inside, touching): (Vec<_>, Vec<_>) = site
@@ -608,7 +632,7 @@ impl<'a> Search<'a> {
             for current in &fresh {
                 self.load(region, current);
                 let aromatic = self.has_aromatic_ring(region);
-                for site in find_matches(&self.graph, self.stage, |atoms| &region.reach[atoms - 1])
+                for site in find_matches(&self.graph, self.scope, |atoms| &region.reach[atoms - 1])
                 {
                     for mapping in site
                         .matches
@@ -977,8 +1001,12 @@ mod tests {
         let mut graph = Graph::new(&smiles);
         graph.perceive(&smiles).unwrap();
         let all: Vec<usize> = (0..graph.atom_count()).collect();
-        let sites = find_matches(&graph, Stage::Second, |_| &all);
-        let mut search = Search::new(&smiles, graph, Stage::Second);
+        let scope = Scope {
+            stage: Stage::Second,
+            shifts: HydrogenShifts::All,
+        };
+        let sites = find_matches(&graph, scope, |_| &all);
+        let mut search = Search::new(&smiles, graph, scope);
         let regions = search.regions(&sites);
         assert_eq!(regions.len(), 1);
         match search.enumerate(&regions[0]) {

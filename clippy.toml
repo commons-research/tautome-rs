@@ -1,0 +1,2 @@
+# Names that `doc_markdown` would take for code.
+doc-valid-idents = ["RDKit", ".."]

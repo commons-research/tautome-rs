@@ -9,7 +9,7 @@ use smiles_rs::Smiles;
 use smiles_rs::bond::Bond;
 use smiles_rs::prelude::{AromaticityPolicy, KekulizationMode};
 
-use crate::rewrite::other_end;
+use crate::rewrite::{hydrogens, other_end};
 
 /// Bond order; aromatic bonds hold the order of a Kekulé structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,11 +103,7 @@ impl Graph {
             .map(|(id, atom)| AtomData {
                 element: atom.element(),
                 charge: atom.charge_value(),
-                hydrogens: if atom.is_bracket_atom() {
-                    atom.hydrogen_count()
-                } else {
-                    smiles.implicit_hydrogen_count(id)
-                },
+                hydrogens: hydrogens(smiles, id),
                 aromatic: atom.aromatic(),
                 in_ring: false,
                 ring_size: 0,
